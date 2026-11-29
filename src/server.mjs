@@ -24,6 +24,7 @@ import {
   dirFromEnv,
   fail,
   hostFromEnv,
+  importConnections,
   modeFromEnv,
   normalizeSettings,
   oauthAccessTtlSecondsFromEnv,
@@ -35,7 +36,6 @@ import {
   restoreBackup,
   same,
   signature,
-  source,
   token,
   toolId
 } from './config.mjs';
@@ -832,8 +832,17 @@ export async function launch({
         return json(200, { ok: true, results });
       }
 
+      if (method === 'POST' && route === '/api/servers/import') {
+        const payload = await readBody(req);
+        const now = cfg.get();
+        const connections = importConnections(payload, now.servers, cfg.prepareSource);
+        cfg.save({ ...now, servers: [...now.servers, ...connections] });
+        cat.notifyIfChanged();
+        return json(201, { imported: connections.length });
+      }
+
       if (method === 'POST' && ['/api/demo', '/api/servers'].includes(route)) {
-        const next = route === '/api/demo' ? demoSource([]) : source(await readBody(req));
+        const next = route === '/api/demo' ? demoSource([]) : cfg.prepareSource(await readBody(req));
         const now = cfg.get();
         if (now.servers.length >= 40) throw fail('最多可配置 40 个连接。');
         if (now.servers.some((s) => s.id === next.id)) throw fail('连接 ID 已存在。', 409);
@@ -860,11 +869,11 @@ export async function launch({
           return json(200, { ok: true });
         }
         if (action === '/oauth/start' && method === 'POST') {
-          if (old.transport !== 'http' || old.authMode !== 'oauth') {
+          if (old.authMode !== 'oauth') {
             throw fail('Connection is not configured for OAuth.', 400);
           }
           const callbackBase = publicUrl || `${isHttpsReq(req) ? 'https' : 'http'}://${h}`;
-          const result = await oauthStore.startAuth(old, callbackBase + '/api/oauth/callback');
+          const result = await oauthStore.startAuth({ ...old, url: cfg.resolveEndpoint(old) }, callbackBase + '/api/oauth/callback');
           if (result.status === 'authorized' && old.enabled) void cat.refresh(old, true);
           return json(200, result);
         }
@@ -881,7 +890,7 @@ export async function launch({
           return json(200, { ok: true });
         }
         if (!action && method === 'PUT') {
-          let next = source({ ...data, id });
+          let next = cfg.prepareSource({ ...data, id }, old);
           const changed = signature(next) !== signature(old);
           if (changed) {
             next = { ...next, allowlist: [], approvedHashes: Object.create(null), overrides: Object.create(null) };

@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.8.11] - 2026-11-29
+
+- Connect to legacy HTTP+SSE upstreams from the connection editor.
+- Import connections by pasting an `mcpServers` JSON object. Imported tools start with an empty approval list.
+- Encrypt remote URLs that carry credentials in their path or query. The import dialog enables encryption by default.
+
 ## [0.8.10] - 2026-11-29
 
 - Connect to Streamable HTTP endpoints with public URL query options, such as a hosted tool preset. Changing the URL, including its query string, resets the connection's existing tool approvals.

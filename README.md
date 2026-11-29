@@ -52,11 +52,13 @@ npm start
 ```
 
 Open **http://127.0.0.1:8787**:
-1. In **Connections**, choose a preset under **Templates**, or click **Add Connection** and enter the upstream URL or local startup command.
+1. In **Connections**, choose a preset under **Templates**, use **Add Connection**, or paste JSON containing `mcpServers` with **Import JSON**. For a legacy SSE upstream, choose **Legacy HTTP+SSE** or use `"type": "sse"` in the JSON.
 2. Click **Fetch Tools** to test the connection. Review and approve the tools you want to expose in **Tool Catalog**.
 3. Open **Connect Agents**, copy the **Streamable HTTP** URL into your client, and sign in with OAuth 2.1 or set a Bearer token. Access profiles have their own URLs and credentials.
 
 An upstream URL can include public query options such as `?bouquet=ptc`. Configure credentials separately under **Authentication**. Changing the query string resets tool approvals for that connection.
+
+Keep **Encrypt remote URLs** selected when importing a hosted endpoint whose URL is itself a credential. Shelf saves an encrypted value and keeps the key in the instance's data directory. Re-enter protected URLs after restoring a Shelf JSON backup on another instance.
 
 Optional global CLI link:
 

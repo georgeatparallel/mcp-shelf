@@ -147,8 +147,32 @@ try {
   await p.getByText('Test Server', { exact: true }).waitFor();
   assert.equal(await p.getByText('Disabled', { exact: true }).count(), 1);
 
+  await p.getByRole('button', { name: 'Import JSON', exact: true }).click();
+  const importDialog = p.getByRole('dialog', { name: 'Import MCP Server JSON' });
+  const configInput = importDialog.getByLabel('MCP server configuration');
+  await configInput.fill('{invalid');
+  await importDialog.getByRole('button', { name: 'Import Connections' }).click();
+  await importDialog.getByRole('alert').getByText('Enter valid JSON containing mcpServers.').waitFor();
+  await configInput.fill(JSON.stringify({ mcpServers: {
+    'sample-sse': { type: 'sse', url: 'https://example.com/private-path/sse?key=fixture', disabled: true }
+  } }));
+  assert.equal(await importDialog.getByLabel('Encrypt remote URLs').isChecked(), true);
+  await importDialog.getByRole('button', { name: 'Import Connections' }).click();
+  const sseRow = p.locator('.row').filter({ has: p.getByRole('heading', { name: 'sample-sse', exact: true }) });
+  await sseRow.getByText(/HTTP\+SSE/).waitFor();
+  await sseRow.getByRole('button', { name: 'Edit', exact: true }).click();
+  const sseDialog = p.getByRole('dialog');
+  assert.equal(await sseDialog.getByLabel('Transport').inputValue(), 'sse');
+  assert.equal(await sseDialog.getByLabel('SSE endpoint URL').inputValue(), '');
+  assert.equal(await sseDialog.getByLabel('Store URL as an encrypted credential').isChecked(), true);
+  await sseDialog.getByText('Leave the URL blank when editing to keep the saved credential.').waitFor();
+  await sseDialog.getByLabel('Transport').selectOption({ label: 'Remote endpoint · Streamable HTTP' });
+  await sseDialog.getByLabel('Streamable HTTP URL').waitFor();
+  await sseDialog.getByLabel('Transport').selectOption({ label: 'Remote endpoint · Legacy HTTP+SSE' });
+  await sseDialog.getByLabel('SSE endpoint URL').waitFor();
+  await sseDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+
   // Only Shelf backup files can be restored.
-  assert.equal(await p.getByRole('button', { name: 'Import', exact: true }).count(), 0);
   const downloading = p.waitForEvent('download');
   await p.getByRole('button', { name: 'Download Backup', exact: true }).click();
   const downloaded = await downloading;

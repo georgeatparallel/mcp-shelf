@@ -60,7 +60,7 @@
         </button>
       </nav>
       <footer>
-        <i class="live"></i> <span id="mode-label"></span> <small>v0.8.10</small>
+        <i class="live"></i> <span id="mode-label"></span> <small>v0.8.11</small>
       </footer>
     </aside>
     <main>
@@ -96,6 +96,7 @@
           <select name="transport">
             <option value="stdio" data-i18n="dialog.stdio">Local process · stdio</option>
             <option value="http" data-i18n="dialog.http">Remote endpoint · Streamable HTTP</option>
+            <option value="sse" data-i18n="dialog.sse">Remote endpoint · Legacy HTTP+SSE</option>
           </select>
         </label>
         <div id="stdio">
@@ -107,8 +108,10 @@
           </div>
         </div>
         <div id="http" hidden>
-          <label><span data-i18n="dialog.url">Streamable HTTP URL</span><input name="url" placeholder="https://example.com/mcp" aria-describedby="http-url-hint"></label>
+          <label><span id="connection-url-label" data-i18n="dialog.url">Streamable HTTP URL</span><input name="url" placeholder="https://example.com/mcp" aria-describedby="http-url-hint"></label>
+          <label class="check"><input type="checkbox" name="privateUrl"><span data-i18n="dialog.privateUrl">Store URL as an encrypted credential</span></label>
           <p class="tip" id="http-url-hint" data-i18n="dialog.urlHint">Use public query options only. Set credentials under Authentication.</p>
+          <p class="tip" id="private-url-hint" data-i18n="dialog.privateUrlHint" hidden>Leave the URL blank when editing to keep the saved credential.</p>
           <label><span data-i18n="dialog.authMode">Authentication</span>
             <select name="authMode">
               <option value="none" data-i18n="dialog.authNone">None</option>
@@ -125,6 +128,27 @@
       <footer class="actions">
         <button type="button" id="cancel" data-i18n="dialog.cancel">Cancel</button>
         <button type="submit" class="primary" data-i18n="dialog.save">Save Connection</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="import-dialog" aria-labelledby="import-title">
+    <form id="import-form">
+      <header>
+        <h2 id="import-title" data-i18n="import.title">Import MCP Server JSON</h2>
+        <button id="import-x" type="button" class="icon-btn" data-i18n-aria="dialog.close" aria-label="Close">×</button>
+      </header>
+      <div class="form-inner">
+        <label><span data-i18n="import.json">MCP server configuration</span>
+          <textarea id="import-json" rows="9" required spellcheck="false" autocomplete="off" aria-describedby="import-tip" placeholder='{"mcpServers":{"example":{"type":"sse","url":"https://example.com/sse"}}}'></textarea>
+        </label>
+        <label class="check"><input type="checkbox" id="import-protect-urls" checked><span data-i18n="import.protectUrls">Encrypt remote URLs</span></label>
+        <p class="tip" id="import-tip" data-i18n="import.tip">Paste JSON containing mcpServers from a trusted source. Shelf takes environment variable names from env. Set credentials separately and approve tools in Tool Catalog.</p>
+        <p id="import-error" class="err" role="alert"></p>
+      </div>
+      <footer class="actions">
+        <button type="button" id="import-cancel" data-i18n="dialog.cancel">Cancel</button>
+        <button type="submit" class="primary" data-i18n="import.submit">Import Connections</button>
       </footer>
     </form>
   </dialog>

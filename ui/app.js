@@ -246,7 +246,7 @@ function sources() {
             { class: 'sub mono' },
             t('sources.metaLine', {
               id: s.id,
-              transport: s.transport === 'stdio' ? 'stdio' : 'Streamable HTTP',
+              transport: { stdio: 'stdio', http: 'Streamable HTTP', sse: 'HTTP+SSE' }[s.transport],
               discovered: s.tools.length,
               allowed: allowedCount
             })
@@ -368,6 +368,7 @@ function sources() {
       t('sources.title'),
       t('sources.sub'),
       actions(
+        btn(t('import.open'), (e) => openImport(e.currentTarget)),
         btn(t('sources.templates'), (e) => openTemplates(e.currentTarget)),
         btn(t('sources.add'), (e) => openEditor(null, e.currentTarget), 'primary')
       )
@@ -1214,11 +1215,23 @@ const form = $('#form');
 const f = (name) => form.elements.namedItem(name);
 
 function transport() {
-  const std = f('transport').value === 'stdio';
+  const type = f('transport').value;
+  const std = type === 'stdio';
+  const sse = type === 'sse';
+  const isPrivate = f('privateUrl').checked;
   $('#stdio').hidden = !std;
   $('#http').hidden = std;
   f('command').required = std;
-  f('url').required = !std;
+  f('url').required = !std && !(isPrivate && editing?.privateUrl);
+  f('url').type = isPrivate ? 'password' : 'text';
+  f('url').autocomplete = isPrivate ? 'new-password' : 'off';
+  f('url').placeholder = isPrivate && editing?.privateUrl ? '' : sse ? 'https://example.com/sse' : 'https://example.com/mcp';
+  f('url').setAttribute('aria-describedby', isPrivate ? 'private-url-hint' : 'http-url-hint');
+  $('#http-url-hint').hidden = isPrivate;
+  $('#private-url-hint').hidden = !isPrivate;
+  const urlLabel = $('#connection-url-label');
+  urlLabel.dataset.i18n = sse ? 'dialog.sseUrl' : 'dialog.url';
+  urlLabel.textContent = t(urlLabel.dataset.i18n);
   const authMode = f('authMode').value;
   $('#bearer-wrap').hidden = std || authMode !== 'bearer';
 }
@@ -1232,6 +1245,7 @@ function openEditor(s, button, isPrefill = false) {
     if (s?.[k]) f(k).value = s[k];
   }
   if (!s?.authMode) f('authMode').value = s?.bearerEnv ? 'bearer' : 'none';
+  f('privateUrl').checked = s?.privateUrl === true;
   f('enabled').checked = s ? s.enabled : true;
   f('args').value = s?.args ? JSON.stringify(s.args) : '';
   f('envKeys').value = s?.envKeys?.join(', ') || '';
@@ -1260,6 +1274,7 @@ $('#x').onclick = $('#cancel').onclick = () => dialog.close();
 dialog.addEventListener('close', () => originButton?.focus());
 f('transport').addEventListener('change', transport);
 f('authMode').addEventListener('change', transport);
+f('privateUrl').addEventListener('change', transport);
 
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -1284,6 +1299,7 @@ form.addEventListener('submit', async (e) => {
     ),
     args,
     envKeys: f('envKeys').value.split(/[,\s]+/).filter(Boolean),
+    privateUrl: f('privateUrl').checked,
     enabled: f('enabled').checked
   };
   const submit = form.querySelector('[type=submit]');
@@ -1296,6 +1312,54 @@ form.addEventListener('submit', async (e) => {
     toast(r.permissions_reset ? t('toast.savedReset') : t('toast.saved'));
   } catch (err) {
     if (dialog.open) error.textContent = err.message;
+    else toast(err.message, true);
+  } finally {
+    submit.disabled = false;
+  }
+});
+
+const importDialog = $('#import-dialog');
+const importForm = $('#import-form');
+const importJson = $('#import-json');
+const importError = $('#import-error');
+
+function openImport(button) {
+  originButton = button;
+  importForm.reset();
+  importError.textContent = '';
+  importDialog.showModal();
+  importJson.focus();
+}
+
+$('#import-x').onclick = $('#import-cancel').onclick = () => importDialog.close();
+importDialog.addEventListener('close', () => {
+  importForm.reset();
+  originButton?.focus();
+});
+
+importForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  importError.textContent = '';
+  let payload;
+  try {
+    payload = JSON.parse(importJson.value);
+  } catch {
+    importError.textContent = t('import.invalidJson');
+    return;
+  }
+  const submit = importForm.querySelector('[type=submit]');
+  submit.disabled = true;
+  try {
+    const { imported } = await request('servers/import', 'POST', {
+      mcpServers: payload?.mcpServers,
+      protectRemoteUrls: $('#import-protect-urls').checked
+    });
+    importDialog.close();
+    await load();
+    render();
+    toast(t('import.saved', { count: imported }));
+  } catch (err) {
+    if (importDialog.open) importError.textContent = err.message;
     else toast(err.message, true);
   } finally {
     submit.disabled = false;

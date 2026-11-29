@@ -4,6 +4,7 @@ import fs from 'node:fs';import os from 'node:os';import path from 'node:path';i
 import {fileURLToPath} from 'node:url';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
+import {SSEServerTransport} from '@modelcontextprotocol/sdk/server/sse.js';
 import {StreamableHTTPServerTransport} from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
  CallToolResultSchema,
@@ -282,6 +283,103 @@ test('Streamable HTTP upstream, pagination, separate bearer, exact result and no
  assert.equal(updated.permissions_reset,true);
  assert.deepEqual((await f.get()).servers[0].allowlist,[]);
 });
+
+test('legacy HTTP+SSE upstream uses bearer auth and forwards approved tool calls', async t => {
+  const fixtureState = await fixture(t);
+  const gateway = await fixtureState.bridge();
+  const env = 'SHELF_TEST_SSE_BEARER';
+  const secret = 'test-sse-upstream-token';
+  const linkSecret = 'test-private-endpoint-path';
+  process.env[env] = secret;
+  t.after(() => delete process.env[env]);
+
+  const sessions = new Map();
+  const requests = new Set();
+  const upstream = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    if (req.headers.authorization !== 'Bearer ' + secret) {
+      res.writeHead(401).end();
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/' + linkSecret + '/sse' && url.searchParams.get('key') === linkSecret) {
+      requests.add('GET');
+      const transport = new SSEServerTransport('/messages', res);
+      const server = createMcp(
+        () => ({ tools: [{ name: 'ping', inputSchema: { type: 'object', additionalProperties: false } }] }),
+        () => ({ content: [{ type: 'text', text: 'pong' }], structuredContent: { via: 'sse' } })
+      );
+      sessions.set(transport.sessionId, transport);
+      res.once('close', () => {
+        sessions.delete(transport.sessionId);
+        void server.close();
+      });
+      await server.connect(transport);
+      return;
+    }
+    const transport = sessions.get(url.searchParams.get('sessionId'));
+    if (req.method === 'POST' && url.pathname === '/messages' && transport) {
+      requests.add('POST');
+      await transport.handlePostMessage(req, res);
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    upstream.closeAllConnections();
+    upstream.close();
+  });
+
+  const url = 'http://127.0.0.1:' + upstream.address().port + '/' + linkSecret + '/sse?key=' + linkSecret;
+  await fixtureState.api('servers/import', 'POST', { protectRemoteUrls: true, mcpServers: { legacy: { type: 'sse', url } } }, 201);
+  const state = await fixtureState.get();
+  const source = state.servers[0];
+  assert.equal(source.transport, 'sse');
+  assert.equal(source.privateUrl, true);
+  assert.equal(source.url, '');
+  assert.equal(source.privateEndpoint, undefined);
+  await fixtureState.api('servers/legacy', 'PUT', { ...source, bearerEnv: env, authMode: 'bearer' });
+  await fixtureState.api('servers/legacy/refresh', 'POST');
+  assert.equal((await data(gateway, 'search_tool', { server_id: 'legacy' })).total, 0);
+  await fixtureState.api('servers/legacy', 'PUT', { ...source, bearerEnv: env, authMode: 'bearer', allowlist: ['ping'] });
+  assert.equal((await data(gateway, 'search_tool', { server_id: 'legacy' })).matches[0].tool_id, 'legacy/ping');
+  assert.deepEqual(await data(gateway, 'call_tool', { tool_id: 'legacy/ping' }), { via: 'sse' });
+  assert.deepEqual([...requests].sort(), ['GET', 'POST']);
+  const backup = await fixtureState.api('backup', 'GET');
+  assert.equal(backup.servers[0].transport, 'sse');
+  assert.match(backup.servers[0].privateEndpoint, /^v1\./);
+  assert.equal(JSON.stringify(backup).includes(secret), false);
+  assert.equal(JSON.stringify(backup).includes(linkSecret), false);
+  assert.equal(fs.readFileSync(fixtureState.app.config.file, 'utf8').includes(linkSecret), false);
+  if (process.platform !== 'win32') {
+    const keyPath = path.join(fixtureState.app.config.dir, 'oauth', '_endpoint-key.json');
+    assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600);
+  }
+  await fixtureState.restart();
+  const reconnected = await fixtureState.bridge();
+  assert.deepEqual(await data(reconnected, 'call_tool', { tool_id: 'legacy/ping' }), { via: 'sse' });
+});
+
+test('mcpServers JSON adds connections atomically and persists only environment names', async t => {
+  const f = await fixture(t);
+  const remote = { type: 'http', url: 'https://example.com/mcp?view=docs' };
+  const local = { command: 'node', args: ['server.js'], env: { API_TOKEN: 'test-plaintext-token' } };
+  const imported = await f.api('servers/import', 'POST', { mcpServers: { 'Local Docs': local, remote } }, 201);
+  assert.equal(imported.imported, 2);
+  const backup = await f.api('backup', 'GET');
+  assert.deepEqual(backup.servers.map(({ id, transport, allowlist }) => ({ id, transport, allowlist })), [
+    { id: 'local-docs', transport: 'stdio', allowlist: [] },
+    { id: 'remote', transport: 'http', allowlist: [] }
+  ]);
+  assert.deepEqual(backup.servers[0].envKeys, ['API_TOKEN']);
+  assert.equal(fs.readFileSync(f.app.config.file, 'utf8').includes('test-plaintext-token'), false);
+
+  await f.api('servers/import', 'POST', { mcpServers: { 'valid-first': remote, 'LOCAL DOCS': local } }, 409);
+  await f.api('servers/import', 'POST', { mcpServers: { withHeaders: { ...remote, headers: { Authorization: 'Bearer test-value' } } } }, 400);
+  await f.api('servers/import', 'POST', { mcpServers: { withSecret: { ...remote, url: 'https://example.com/mcp?api_key=test-value' } } }, 400);
+  await f.api('servers/import', 'POST', { mcpServers: { unsupported: { serverUrl: remote.url } } }, 400);
+  assert.deepEqual(await f.api('backup', 'GET'), backup);
+});
 test('admin guards, separate client secret, and rejected unsafe URL settings',async t=>{
  const f=await fixture(t),u=f.app.url;
  assert.equal((await fetch(u+'/api/state',{headers:{Origin:'https://example.invalid'}})).status,403);
@@ -298,7 +396,7 @@ test('admin guards, separate client secret, and rejected unsafe URL settings',as
  }
  for (const name of ['key','ak','%61pi%5FKey','access_token','X-Amz-Signature']) {
   const result=await f.api('servers','POST',{id:'unsafe',transport:'http',url:'https://example.com/mcp?'+name+'=test-query-credential'},400);
-  assert.match(result.error,/公开选项/);
+  assert.match(result.error,/public query options/);
   assert.doesNotMatch(result.error,/test-query-credential/);
  }
  await f.api('demo','POST',undefined,201);assert.equal((await f.get()).servers[0].allowlist.length,0);

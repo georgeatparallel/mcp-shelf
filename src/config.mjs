@@ -1,11 +1,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 export const APP_NAME = 'mcp-shelf';
-export const APP_VERSION = '0.8.10';
+export const APP_VERSION = '0.8.11';
 const CONFIG_VERSION = 2;
 export const DEFAULT_PORT = 8787;
 export const CLI_PATH = fileURLToPath(new URL('./main.mjs', import.meta.url));
@@ -137,6 +137,29 @@ const isAllowedEnvName = (x) => envName.test(x) && !BLOCKED_ENV_NAMES.test(x);
 const CREDENTIAL_QUERY_NAME =
   /(?:token|secret|password|passwd|authorization|cookie|credentials?|signature|(?:api|auth|access|private|secret|secretaccess|subscription)key(?:id)?|sessionid)$|^(?:ak|sk|key|auth|pwd|sig|jwt|bearer|session|code)$/;
 
+function remoteUrl(value, isPrivate = false) {
+  let url;
+  try {
+    url = new URL(limited(value, 'URL', 1800, true));
+  } catch {
+    throw fail('Enter a valid MCP URL.');
+  }
+  const allowedHttp = url.protocol === 'https:' ||
+    (url.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname));
+  if (url.username || url.password || url.href.includes('#') || !allowedHttp) {
+    throw fail('Use HTTPS or loopback HTTP with no user information or fragment.');
+  }
+  if (!isPrivate) {
+    for (const name of url.searchParams.keys()) {
+      const key = name.normalize('NFKC').toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (CREDENTIAL_QUERY_NAME.test(key)) {
+        throw fail('Protect the remote URL or configure credentials separately. Public URLs only support public query options.');
+      }
+    }
+  }
+  return url.href;
+}
+
 export function source(v) {
   if (!rec(v) || typeof v.id !== 'string' || !serverId.test(v.id)) {
     throw fail('连接 ID 需要小写字母开头，只能含小写字母、数字、横线和下划线。');
@@ -191,27 +214,14 @@ export function source(v) {
       envKeys: [...new Set(array(v.envKeys, isAllowedEnvName, '环境变量名', 50))]
     };
   }
-  if (v.transport !== 'http') {
-    throw fail('选择 stdio 或 Streamable HTTP。');
+  if (v.transport !== 'http' && v.transport !== 'sse') {
+    throw fail('Choose stdio, Streamable HTTP, or legacy HTTP+SSE.');
   }
-  let u;
-  try {
-    u = new URL(limited(v.url, 'URL', 1800, true));
-  } catch {
-    throw fail('无效的 MCP URL。');
-  }
-  const allowedHttp =
-    u.protocol === 'https:' ||
-    (u.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(u.hostname));
-  if (u.username || u.password || u.href.includes('#') || !allowedHttp) {
-    throw fail('使用 HTTPS 或回环 HTTP，URL 不含登录凭据或片段。');
-  }
-  for (const name of u.searchParams.keys()) {
-    const key = name.normalize('NFKC').toLowerCase().replace(/[^a-z0-9]/g, '');
-    if (CREDENTIAL_QUERY_NAME.test(key)) {
-      throw fail('URL 查询参数只支持公开选项。请通过连接的认证设置提供凭据。');
-    }
-  }
+  const privateEndpoint = v.privateEndpoint;
+  if (privateEndpoint !== undefined && (
+    typeof privateEndpoint !== 'string' || !/^v1\.[\w-]{16}\.[\w-]{22}\.[\w-]{1,25000}$/.test(privateEndpoint)
+  )) throw fail('Invalid encrypted remote URL.');
+  const endpoint = privateEndpoint ? { url: '', privateEndpoint } : { url: remoteUrl(v.url) };
   const bearerEnv = limited(v.bearerEnv, 'Bearer 变量名', 100);
   if (bearerEnv && !isAllowedEnvName(bearerEnv)) {
     throw fail('无效或受保护的 Bearer 环境变量名。');
@@ -223,11 +233,111 @@ export function source(v) {
       : rawMode === 'bearer' || (!rawMode && bearerEnv)
         ? 'bearer'
         : 'none';
-  return { ...common, url: u.href, authMode, bearerEnv: authMode === 'bearer' ? bearerEnv : '' };
+  return { ...common, ...endpoint, authMode, bearerEnv: authMode === 'bearer' ? bearerEnv : '' };
+}
+
+export function importConnections(payload, existing, prepareSource) {
+  const entries = rec(payload) && Object.hasOwn(payload, 'mcpServers') ? payload.mcpServers : null;
+  if (!rec(entries) || !Object.keys(entries).length) {
+    throw fail('Expected a JSON object with at least one connection in mcpServers.');
+  }
+  if (existing.length + Object.keys(entries).length > 40) {
+    throw fail('Maximum 40 connections allowed.');
+  }
+  const used = new Set(existing.map((server) => server.id));
+  return Object.entries(entries).map(([name, entry]) => {
+    const slug = name.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+    const id = (/^[a-z]/.test(slug) ? slug : 'mcp-' + slug).slice(0, 48);
+    if (!slug || !rec(entry)) throw fail('Every mcpServers entry needs a name and a configuration object.');
+    if (used.has(id)) throw fail(`Connection ID ${id} already exists.`, 409);
+    if (id === 'mcp-shelf' || id === 'mcp_shelf') throw fail('The Shelf connection cannot be imported into itself.');
+
+    try {
+      if (entry.command !== undefined && entry.url !== undefined) {
+        throw fail('Provide one executable or one remote URL.');
+      }
+      const transport = entry.type === 'streamable-http'
+        ? 'http'
+        : entry.type ?? (entry.command !== undefined ? 'stdio' : 'http');
+      if ((transport === 'stdio' && entry.url !== undefined) ||
+          (transport !== 'stdio' && entry.command !== undefined)) {
+        throw fail('The connection fields do not match the declared transport.');
+      }
+      if (entry.headers !== undefined && (!rec(entry.headers) || Object.keys(entry.headers).length)) {
+        throw fail('Remove inline headers and configure authentication separately.');
+      }
+      if (entry.env !== undefined && !rec(entry.env)) throw fail('env must be an object.');
+      const args = array(entry.args, (arg) => arg.length <= 4096 && !arg.includes('\0'), 'arguments', 100);
+      if (args.some((arg) => /^--(?:api[-_]?key|(?:access[-_]?)?token|password|secret|authorization|headers?)(?:=|$)/i.test(arg))) {
+        throw fail('Use environment variables for credentials instead of command arguments.');
+      }
+
+      const connection = prepareSource({
+        id,
+        label: entry.label ?? name,
+        description: entry.description,
+        enabled: entry.enabled !== false && entry.disabled !== true,
+        transport,
+        command: entry.command,
+        args,
+        cwd: entry.cwd,
+        envKeys: Object.keys(entry.env ?? {}),
+        url: entry.url,
+        privateUrl: payload.protectRemoteUrls === true && transport !== 'stdio'
+      });
+      used.add(id);
+      return connection;
+    } catch (err) {
+      if (!err.status) throw err;
+      throw fail(`${id}: ${err.message}`, err.status);
+    }
+  });
 }
 
 export const signature = (s) =>
-  JSON.stringify([s.transport, s.command, s.cwd, s.args, s.envKeys, s.url, s.authMode, s.bearerEnv]);
+  JSON.stringify([s.transport, s.command, s.cwd, s.args, s.envKeys, s.privateEndpoint || s.url, s.authMode, s.bearerEnv]);
+
+function endpointKey(dir, create) {
+  const keyDir = path.join(dir, 'oauth');
+  const file = path.join(keyDir, '_endpoint-key.json');
+  if (create && !fs.existsSync(file)) {
+    fs.mkdirSync(keyDir, { recursive: true, mode: 0o700 });
+    const temp = path.join(keyDir, '.key-' + token());
+    try {
+      fs.writeFileSync(temp, JSON.stringify({ key: token() }), { flag: 'wx', mode: 0o600 });
+      fs.linkSync(temp, file);
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+    } finally {
+      if (fs.existsSync(temp)) fs.unlinkSync(temp);
+    }
+  }
+  const { key } = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (typeof key !== 'string' || !/^[\da-f]{64}$/.test(key)) throw new Error('Invalid remote URL key');
+  return Buffer.from(key, 'hex');
+}
+
+function sealEndpoint(dir, id, url) {
+  if (!serverId.test(id)) throw fail('Invalid connection ID.');
+  const nonce = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', endpointKey(dir, true), nonce);
+  cipher.setAAD(Buffer.from(id));
+  const encrypted = Buffer.concat([cipher.update(remoteUrl(url, true), 'utf8'), cipher.final()]);
+  return 'v1.' + [nonce, cipher.getAuthTag(), encrypted].map(part => part.toString('base64url')).join('.');
+}
+
+function resolveEndpoint(dir, connection) {
+  if (!connection.privateEndpoint) return connection.url;
+  try {
+    const [nonce, tag, data] = connection.privateEndpoint.split('.').slice(1).map(part => Buffer.from(part, 'base64url'));
+    const decipher = createDecipheriv('aes-256-gcm', endpointKey(dir, false), nonce);
+    decipher.setAAD(Buffer.from(connection.id));
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+  } catch {
+    throw fail('The saved remote URL is unavailable. Enter it again in Edit Connection.');
+  }
+}
 
 export function profile(v) {
   if (!rec(v) || typeof v.id !== 'string' || !serverId.test(v.id)) {
@@ -384,6 +494,16 @@ export function openConfig(dir) {
     file,
     dir,
     get: () => cfg,
+    prepareSource(v, previous) {
+      if (!rec(v)) throw fail('Invalid connection configuration.');
+      const privateUrl = v.privateUrl === true && (v.transport === 'http' || v.transport === 'sse');
+      const keepPrivateUrl = v.url === '' || v.url === undefined;
+      const privateEndpoint = privateUrl
+        ? (keepPrivateUrl && previous?.privateEndpoint) || sealEndpoint(dir, v.id, v.url)
+        : undefined;
+      return source({ ...v, privateEndpoint });
+    },
+    resolveEndpoint: (connection) => resolveEndpoint(dir, connection),
     save(next) {
       const temp = path.join(dir, '.save-' + token());
       try {

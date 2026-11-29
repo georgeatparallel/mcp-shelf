@@ -2,7 +2,9 @@ import { createHash } from 'node:crypto';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { addAbortListener } from 'node:events';
 import {
   CallToolRequestSchema,
   CancelTaskRequestSchema,
@@ -92,12 +94,34 @@ export const createMcp = (list, call, opts = APP_NAME) => {
 
 export const newClient = () => new Client({ name: APP_NAME, version: APP_VERSION });
 
+const fetchWithoutRedirects = (fetchFn) => (input, init) => fetchFn(input, { ...init, redirect: 'error' });
+
 export const httpClient = (url, headers = {}, authProvider = undefined, fetchFn = fetch) =>
   new StreamableHTTPClientTransport(new URL(url), {
     ...(authProvider ? { authProvider } : {}),
     requestInit: { headers },
-    fetch: (i, o) => fetchFn(i, { ...o, redirect: 'error' })
+    fetch: fetchWithoutRedirects(fetchFn)
   });
+
+const sseClient = (url, headers = {}, authProvider, fetchFn = fetch) =>
+  new SSEClientTransport(new URL(url), {
+    authProvider,
+    requestInit: { headers },
+    fetch: fetchWithoutRedirects(fetchFn)
+  });
+
+async function connectSse(client, transport, options) {
+  // A legacy server must announce its POST endpoint before SDK request timeouts apply.
+  let listener;
+  const deadline = new Promise((_, reject) => {
+    listener = addAbortListener(options.signal, () => reject(options.signal.reason));
+  });
+  try {
+    await Promise.race([client.connect(transport, options), deadline]);
+  } finally {
+    listener[Symbol.dispose]();
+  }
+}
 
 const allowed = (s, t) => s.allowlist.includes(t.name);
 const text = (v, n) => (typeof v === 'string' ? v.slice(0, n) : '');
@@ -145,7 +169,7 @@ function missingEnvKeysFor(s) {
   if (s.transport === 'stdio') {
     return (s.envKeys || []).filter((k) => process.env[k] == null || process.env[k] === '');
   }
-  if (s.transport === 'http' && s.authMode === 'bearer' && s.bearerEnv && !process.env[s.bearerEnv]) {
+  if (s.authMode === 'bearer' && s.bearerEnv && !process.env[s.bearerEnv]) {
     return [s.bearerEnv];
   }
   return [];
@@ -436,20 +460,25 @@ export class Catalog {
             stderrTail = (stderrTail + chunk.toString('utf8')).slice(-600);
           });
         } else {
+          const remoteClient = s.transport === 'sse' ? sseClient : httpClient;
+          const initialError = error;
+          if (s.privateEndpoint) error = 'The saved remote URL is unavailable. Enter it again in Edit Connection.';
+          const endpoint = this.cfg.resolveEndpoint(s);
+          error = initialError;
           if (s.authMode === 'oauth') {
             if (!this.oauthStore?.hasTokens(s.id)) {
               error = 'OAuth sign-in required. Click OAuth Sign In in Connections.';
               throw new Error('');
             }
             const provider = this.oauthStore.createProvider(s.id);
-            transport = httpClient(s.url, {}, provider, this.oauthStore.fetchFor(s.id));
+            transport = remoteClient(endpoint, {}, provider, this.oauthStore.fetchFor(s.id));
           } else {
             if (s.bearerEnv && !process.env[s.bearerEnv]) {
               error = `Missing Bearer environment variable: ${s.bearerEnv}.`;
               throw new Error('');
             }
-            transport = httpClient(
-              s.url,
+            transport = remoteClient(
+              endpoint,
               s.bearerEnv ? { Authorization: 'Bearer ' + process.env[s.bearerEnv] } : {}
             );
           }
@@ -463,7 +492,8 @@ export class Catalog {
             r.at = 0;
           }
         };
-        await c.connect(transport, opts);
+        if (s.transport === 'sse') await connectSse(c, transport, opts);
+        else await c.connect(transport, opts);
       }
       error = '未能完整读取上游工具目录。';
       const c = r.client;
@@ -523,7 +553,7 @@ export class Catalog {
       r.failures = (r.failures || 0) + 1;
       const delay = BACKOFF_STEPS_MS[Math.min(r.failures - 1, BACKOFF_STEPS_MS.length - 1)];
       r.cooldownUntil = Date.now() + delay;
-      r.error = diagnoseConnectError(err, error, stderrTail);
+      r.error = s.privateEndpoint ? error : diagnoseConnectError(err, error, stderrTail);
       await safeClose(c);
     } finally {
       r.at = Date.now();
@@ -555,11 +585,13 @@ export class Catalog {
   snapshot() {
     return this.cfg.get().servers.map((s) => {
       const r = this.states.get(s.id);
+      const { privateEndpoint, ...connection } = s;
       return {
-        ...s,
+        ...connection,
+        ...(privateEndpoint ? { privateUrl: true } : {}),
         status: s.enabled ? r?.status || 'idle' : 'disabled',
         error: s.enabled ? r?.error || null : null,
-        oauthStatus: s.transport === 'http' && s.authMode === 'oauth' ? this.oauthStore?.getStatus(s.id) || 'required' : null,
+        oauthStatus: s.authMode === 'oauth' ? this.oauthStore?.getStatus(s.id) || 'required' : null,
         missingEnvKeys: missingEnvKeysFor(s),
         tools: r?.tools.map((t) => this.view(s, t, true)) || []
       };
@@ -770,7 +802,7 @@ export class Catalog {
       });
       return answer('Gateway capacity reached.', true);
     }
-    const withDetails = () => this.cfg.get().settings?.logDetails === true;
+    const withDetails = () => !s.privateEndpoint && this.cfg.get().settings?.logDetails === true;
     const argsPreview = withDetails() ? previewJson(a) : undefined;
     this.calls++;
     try {
@@ -877,7 +909,7 @@ export class Catalog {
       });
       return result;
     } catch (err) {
-      const reason = cleanMsg(err?.message, 120);
+      const reason = s.privateEndpoint ? '' : cleanMsg(err?.message, 120);
       this.record({
         source,
         action: 'call_tool',
