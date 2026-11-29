@@ -5,7 +5,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 export const APP_NAME = 'mcp-shelf';
-export const APP_VERSION = '0.8.9';
+export const APP_VERSION = '0.8.10';
 const CONFIG_VERSION = 2;
 export const DEFAULT_PORT = 8787;
 export const CLI_PATH = fileURLToPath(new URL('./main.mjs', import.meta.url));
@@ -134,6 +134,8 @@ export function descriptions(v) {
 
 const BLOCKED_ENV_NAMES = /^(?:MCP_SHELF_|NODE_OPTIONS$|LD_PRELOAD$|LD_LIBRARY_PATH$|DYLD_)/;
 const isAllowedEnvName = (x) => envName.test(x) && !BLOCKED_ENV_NAMES.test(x);
+const CREDENTIAL_QUERY_NAME =
+  /(?:token|secret|password|passwd|authorization|cookie|credentials?|signature|(?:api|auth|access|private|secret|secretaccess|subscription)key(?:id)?|sessionid)$|^(?:ak|sk|key|auth|pwd|sig|jwt|bearer|session|code)$/;
 
 export function source(v) {
   if (!rec(v) || typeof v.id !== 'string' || !serverId.test(v.id)) {
@@ -201,8 +203,14 @@ export function source(v) {
   const allowedHttp =
     u.protocol === 'https:' ||
     (u.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(u.hostname));
-  if (u.username || u.password || u.search || u.hash || !allowedHttp) {
-    throw fail('使用 HTTPS 或回环 HTTP，URL 不含凭据、查询或片段。');
+  if (u.username || u.password || u.href.includes('#') || !allowedHttp) {
+    throw fail('使用 HTTPS 或回环 HTTP，URL 不含登录凭据或片段。');
+  }
+  for (const name of u.searchParams.keys()) {
+    const key = name.normalize('NFKC').toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (CREDENTIAL_QUERY_NAME.test(key)) {
+      throw fail('URL 查询参数只支持公开选项。请通过连接的认证设置提供凭据。');
+    }
   }
   const bearerEnv = limited(v.bearerEnv, 'Bearer 变量名', 100);
   if (bearerEnv && !isAllowedEnvName(bearerEnv)) {

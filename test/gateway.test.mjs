@@ -248,9 +248,11 @@ test('real stdio subprocess bridge and restart persistence', {timeout: 10_000}, 
 test('Streamable HTTP upstream, pagination, separate bearer, exact result and no retry',async t=>{
  const f=await fixture(t), c=await f.bridge();const secret='test-upstream-token', env='SHELF_TEST_UPSTREAM_TOKEN';
  process.env[env]=secret;t.after(()=>delete process.env[env]);
+ const pathWithQuery='/mcp?bouquet=ptc&tag=a%2Bb&tag=a+b';
  let pages=0,calls=0;
  const tool=n=>({name:n,inputSchema:{type:'object',additionalProperties:false}});
  const upstream=http.createServer(async(req,res)=>{
+  if(req.url!==pathWithQuery){res.writeHead(404);return res.end();}
   if(req.headers.authorization!=='Bearer '+secret){res.writeHead(401);return res.end();}
   if(req.method!=='POST'){res.writeHead(405);return res.end();}
   const s=createMcp(r=>{pages++;return r.params?.cursor?{tools:[tool('hidden')]}:{tools:[tool('sample'),tool('refuse')],nextCursor:'page2'};},({name})=>{
@@ -261,12 +263,24 @@ test('Streamable HTTP upstream, pagination, separate bearer, exact result and no
   await s.connect(tr);res.once('close',()=>void s.close());await tr.handleRequest(req,res);
  });
  await new Promise(r=>upstream.listen(0,'127.0.0.1',r));t.after(()=>{upstream.closeAllConnections();upstream.close();});
- await f.api('servers','POST',{id:'remote',enabled:true,transport:'http',url:'http://127.0.0.1:'+upstream.address().port+'/mcp',bearerEnv:env,allowlist:['sample','refuse']},201);
+ const url='http://127.0.0.1:'+upstream.address().port+pathWithQuery;
+ const source={id:'remote',enabled:true,transport:'http',url,bearerEnv:env,allowlist:['sample','refuse']};
+ await f.api('servers','POST',source,201);
  assert.equal((await data(c,'search_tool',{server_id:'remote'})).total,2);assert.equal(pages,2);
  const good=await call(c,'call_tool',{tool_id:'remote/sample'});
  assert.equal(good.content[1].type,'resource_link');assert.deepEqual(good.structuredContent,{count:7});
  assert.equal((await call(c,'call_tool',{tool_id:'remote/refuse'})).isError,true);assert.equal(calls,2);
  assert.equal(JSON.stringify(await f.get()).includes(secret),false);
+ const backup=await f.api('backup','GET');
+ assert.equal(backup.servers[0].url,url);
+ assert.equal(JSON.stringify(backup).includes(secret),false);
+ await f.api('servers/remote','DELETE');
+ await f.api('restore','POST',backup);
+ await f.restart();
+ assert.equal((await f.get()).servers[0].url,url);
+ const updated=await f.api('servers/remote','PUT',{...source,url:url.replace('ptc','files')});
+ assert.equal(updated.permissions_reset,true);
+ assert.deepEqual((await f.get()).servers[0].allowlist,[]);
 });
 test('admin guards, separate client secret, and rejected unsafe URL settings',async t=>{
  const f=await fixture(t),u=f.app.url;
@@ -279,6 +293,14 @@ test('admin guards, separate client secret, and rejected unsafe URL settings',as
  assert.equal(JSON.stringify(await f.get()).includes(f.app.config.get().token),false);
  await f.api('servers','POST',{id:'unsafe',transport:'http',url:'http://example.com/mcp',enabled:true},400);
  await f.api('servers','POST',{id:'unsafe',transport:'http',url:'https://user:secret@example.com/mcp',enabled:true},400);
+ for (const fragment of ['#details','#']) {
+  await f.api('servers','POST',{id:'unsafe',transport:'http',url:'https://example.com/mcp?option=tools'+fragment},400);
+ }
+ for (const name of ['key','ak','%61pi%5FKey','access_token','X-Amz-Signature']) {
+  const result=await f.api('servers','POST',{id:'unsafe',transport:'http',url:'https://example.com/mcp?'+name+'=test-query-credential'},400);
+  assert.match(result.error,/公开选项/);
+  assert.doesNotMatch(result.error,/test-query-credential/);
+ }
  await f.api('demo','POST',undefined,201);assert.equal((await f.get()).servers[0].allowlist.length,0);
  await f.api('servers/demo','DELETE');assert.equal((await f.get()).servers.length,0);
 });

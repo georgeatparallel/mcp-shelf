@@ -56,6 +56,8 @@ Open **http://127.0.0.1:8787**:
 2. Click **Fetch Tools** to test the connection. Review and approve the tools you want to expose in **Tool Catalog**.
 3. Open **Connect Agents**, copy the **Streamable HTTP** URL into your client, and sign in with OAuth 2.1 or set a Bearer token. Access profiles have their own URLs and credentials.
 
+An upstream URL can include public query options such as `?bouquet=ptc`. Configure credentials separately under **Authentication**. Changing the query string resets tool approvals for that connection.
+
 Optional global CLI link:
 
 ```sh
@@ -104,6 +106,8 @@ Use **Download Backup** in **Connections** to save Shelf connections, tool appro
 Choose **All enabled connections** or **Selected connections** for each access profile. An empty selection grants no connection access. Upgrading from v0.8.5 or earlier keeps the existing scope and credentials for each legacy profile and snapshots the original config to `config.v1.json` with mode `0600`.
 
 Older releases reject the new config format at startup. To roll back, stop the gateway, save a copy of the current config, and review the snapshot for permissions or credentials revoked since the upgrade before restoring it as `config.json`. Start the old version with the restored config. Any changes made after the snapshot need to be reapplied.
+
+When rolling back to v0.8.9 or earlier, use a configuration saved before you added upstream URLs with query strings.
 
 ## Internationalization
 

@@ -207,6 +207,7 @@ export default {
   'dialog.cwd': '工作目录（可选）',
   'dialog.envKeys': '传入的环境变量名',
   'dialog.url': 'Streamable HTTP URL',
+  'dialog.urlHint': 'URL 查询参数只填公开选项。凭据通过下方认证设置配置。',
   'dialog.bearerEnv': 'Bearer Token 的环境变量名（可选）',
   'dialog.enabled': '启用连接',
   'dialog.tip': '只添加可信服务。本地进程以你的系统账号运行。更换上游地址或进程会清除旧授权。',

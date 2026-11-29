@@ -207,6 +207,7 @@ export default {
   'dialog.cwd': 'Working directory (optional)',
   'dialog.envKeys': 'Forwarded env var names',
   'dialog.url': 'Streamable HTTP URL',
+  'dialog.urlHint': 'Use public query options only. Set credentials under Authentication.',
   'dialog.bearerEnv': 'Bearer token env var name (optional)',
   'dialog.enabled': 'Enable connection',
   'dialog.tip': 'Only add trusted servers. Local stdio processes run with your user permissions. Changing command, URL, or credential env names resets existing approvals.',

@@ -1,6 +1,6 @@
 {
   "name": "mcp-shelf",
-  "version": "0.8.9",
+  "version": "0.8.10",
   "description": "Local & self-hosted MCP gateway and workbench — configure upstream MCP servers once and share them across Grok Build, Codex, Claude Code, and Google Antigravity.",
   "repository": {
     "type": "git",

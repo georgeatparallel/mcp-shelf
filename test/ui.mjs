@@ -139,7 +139,9 @@ try {
   await d.getByLabel('Connection ID').fill('sleeping-http');
   await d.getByLabel('Display Name').fill('Test Server');
   await d.getByLabel('Transport').selectOption('http');
-  await d.getByLabel('Streamable HTTP URL').fill('http://127.0.0.1:9/mcp');
+  const queryUrl = 'http://127.0.0.1:9/mcp?bouquet=ptc';
+  await d.getByLabel('Streamable HTTP URL').fill(queryUrl);
+  await d.getByText('Use public query options only. Set credentials under Authentication.').waitFor();
   await d.getByLabel('Enable connection').uncheck();
   await d.getByRole('button', { name: 'Save Connection' }).click();
   await p.getByText('Test Server', { exact: true }).waitFor();
@@ -154,6 +156,7 @@ try {
   const backup = JSON.parse(fs.readFileSync(backupPath, 'utf8'));
   assert.equal(backup.format, 'mcp-shelf-backup');
   assert.equal(backup.servers.find(s => s.id === 'sleeping-http').label, 'Test Server');
+  assert.equal(backup.servers.find(s => s.id === 'sleeping-http').url, queryUrl);
 
   await p.getByRole('button', { name: 'Restore Backup', exact: true }).click();
   const restore = p.getByRole('dialog');

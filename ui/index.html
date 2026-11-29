@@ -60,7 +60,7 @@
         </button>
       </nav>
       <footer>
-        <i class="live"></i> <span id="mode-label"></span> <small>v0.8.9</small>
+        <i class="live"></i> <span id="mode-label"></span> <small>v0.8.10</small>
       </footer>
     </aside>
     <main>
@@ -107,7 +107,8 @@
           </div>
         </div>
         <div id="http" hidden>
-          <label><span data-i18n="dialog.url">Streamable HTTP URL</span><input name="url" placeholder="https://example.com/mcp"></label>
+          <label><span data-i18n="dialog.url">Streamable HTTP URL</span><input name="url" placeholder="https://example.com/mcp" aria-describedby="http-url-hint"></label>
+          <p class="tip" id="http-url-hint" data-i18n="dialog.urlHint">Use public query options only. Set credentials under Authentication.</p>
           <label><span data-i18n="dialog.authMode">Authentication</span>
             <select name="authMode">
               <option value="none" data-i18n="dialog.authNone">None</option>

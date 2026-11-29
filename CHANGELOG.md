@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.8.10] - 2026-11-29
+
+- Connect to Streamable HTTP endpoints with public URL query options, such as a hosted tool preset. Changing the URL, including its query string, resets the connection's existing tool approvals.
+
 ## [0.8.9] - 2026-11-28
 
 - Use a deployment-neutral workbench title and show the remote instance labels on the sign-in page in English and Simplified Chinese.
