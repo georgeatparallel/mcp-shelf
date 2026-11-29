@@ -115,8 +115,10 @@ mcp.example.com {
 
 **远程模式安全机制：**
 - 启用 `MCP_SHELF_MODE=remote`（或非回环绑定）时，**强制要求**至少 12 位的 `MCP_SHELF_ADMIN_PASSWORD`，未设置直接拒绝启动。
-- 管理台使用 `scrypt` 校验密码 + 防爆破速率限制（15 分钟 10 次） + HMAC-SHA256 签名的 `HttpOnly; SameSite=Strict; Secure` Session Cookie。
+- 管理台使用 `scrypt` 校验密码 + 防爆破速率限制（15 分钟 10 次，并发请求同样计数） + HMAC-SHA256 签名的 `HttpOnly; SameSite=Strict; Secure` Session Cookie。会话签名密钥是数据目录中单独生成的随机密钥，与任何 MCP 令牌无关。修改管理密码会让所有浏览器重新登录，退出登录在重启后依然有效。
 - `/mcp` 支持 OAuth 2.1 或 64 位十六进制 Bearer 令牌。令牌可在「接入 Agent」页查看、复制和轮换。轮换后，使用旧令牌的设备立即失效。
+- OAuth 授权页会显示授权码的回调地址，对非本机地址给出警告，并要求明确选择访问范围。
+- 部署在反向代理后时，请设置 `MCP_SHELF_TRUST_PROXY=true`（自带的 `docker-compose.yml` 已设置），这样速率限制才会按客户端计算并能识别 HTTPS。仅当端口只能经由代理访问时才开启。
 
 ## 管理台功能
 
@@ -146,6 +148,8 @@ mcp.example.com {
 - **上游凭据**通过 `envKeys` 和 `bearerEnv` 引用环境变量名。受保护的端点 URL 和直接粘贴的 Bearer Token 加密保存，OAuth 令牌与配置备份分开存储。
 - **四重本机管理台防护**：仅监听 `127.0.0.1`，严格校验 `Host`、`Origin`、`Sec-Fetch-Site` 与 `X-Shelf-CSRF`。请勿将管理台暴露至公网或共享网络。
 - **最小权限原则**下，新发现的工具默认禁止。更改上游命令、URL 或凭据设置会自动重置旧授权。`stdio` 进程继承当前系统用户权限，**请仅添加可信服务**。
+- **定义锁定**：授权工具时会锁定其完整定义的指纹，包括输入/输出 Schema、标题、描述和注解。开启严格漂移保护后，任何变化都会阻止调用，直到重新授权。
+- **静态加密范围**：加密保护的是 `config.json` 和下载的备份。加密密钥、上游 OAuth 令牌和会话状态位于数据目录的 `oauth/` 文件夹（权限 `0600`），能以 Shelf 用户身份读取该目录的人即可使用这些凭据。
 - **调用约束**：输入请求上限 1 MiB，上游回包上限 512 KB，发现超时 12s，调用超时 30s，不自动重试写操作。
 
 更多架构权衡与边界见 [设计说明](docs/design.zh-CN.md) 与 [验收记录](docs/verification.zh-CN.md)。

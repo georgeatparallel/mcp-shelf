@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 import { createHmac, scrypt, scryptSync } from 'node:crypto';
 import { promisify } from 'node:util';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -57,7 +58,7 @@ const security = {
   'Referrer-Policy': 'no-referrer',
   'X-Frame-Options': 'DENY',
   'Content-Security-Policy':
-    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https: data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 };
 
 async function readBody(req, limit = 1_048_576) {
@@ -126,12 +127,62 @@ function parseCookies(header) {
   return out;
 }
 
-function createAuth(cfg, adminPassword, { trustProxy = false } = {}) {
+/**
+ * Admin session state lives in its own 0600 file so the HMAC key never depends on
+ * credentials that are handed to MCP clients (the gateway token, profile tokens).
+ */
+function openSessionStore(dir) {
+  const file = dir ? path.join(dir, 'oauth', '_session.json') : null;
+  let key = '';
+  const revoked = new Map();
+  if (file) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (typeof raw.key === 'string' && /^[0-9a-f]{64}$/.test(raw.key)) key = raw.key;
+      if (key && raw.revoked && typeof raw.revoked === 'object') {
+        const now = Date.now();
+        for (const [nonce, exp] of Object.entries(raw.revoked)) {
+          if (/^[0-9a-f]{24}$/.test(nonce) && typeof exp === 'number' && exp > now) revoked.set(nonce, exp);
+        }
+      }
+    } catch {
+      // Missing or unreadable state starts a fresh key (existing sessions sign in again).
+    }
+  }
+  const save = () => {
+    if (!file) return;
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const temp = `${file}.${token()}.tmp`;
+    try {
+      fs.writeFileSync(temp, JSON.stringify({ version: 1, key, revoked: Object.fromEntries(revoked) }) + '\n', {
+        flag: 'wx',
+        mode: 0o600
+      });
+      fs.renameSync(temp, file);
+    } finally {
+      fs.rmSync(temp, { force: true });
+    }
+  };
+  if (!key) {
+    key = token();
+    save();
+  }
+  return { key: Buffer.from(key, 'hex'), revoked, save };
+}
+
+const MAX_CONCURRENT_PASSWORD_CHECKS = 4;
+const MAX_QUEUED_PASSWORD_CHECKS = 32;
+
+function createAuth(adminPassword, { trustProxy = false, dir = null } = {}) {
   const salt = 'mcp-shelf-auth-v1';
   const expectedHash = adminPassword ? scryptSync(adminPassword, salt, 32).toString('hex') : '';
-  const sessionSecret = () => createHmac('sha256', cfg.get().token).update('session-key-v1').digest();
+  const sessions = openSessionStore(dir);
+  // Bind sessions to the configured admin password: changing it signs every browser out.
+  const sessionKey = createHmac('sha256', sessions.key).update('session-key-v2:' + expectedHash).digest();
   const attempts = new Map();
-  const revokedSessions = new Map();
+  const revokedSessions = sessions.revoked;
+  let activeChecks = 0;
+  const waiting = [];
 
   const clientKey = (req) => {
     if (trustProxy && req.headers['x-forwarded-for']) {
@@ -154,47 +205,68 @@ function createAuth(cfg, adminPassword, { trustProxy = false } = {}) {
     }
   };
 
-  const checkRateLimit = (req) => {
-    const k = clientKey(req);
-    const now = Date.now();
-    const recEntry = attempts.get(k);
-    if (!recEntry || now - recEntry.since > LOGIN_WINDOW_MS) return true;
-    return recEntry.count < LOGIN_MAX_FAILS;
-  };
-
-  const recordFail = (req) => {
-    const k = clientKey(req);
-    const now = Date.now();
-    const prev = attempts.get(k);
-    if (!prev || now - prev.since > LOGIN_WINDOW_MS) {
-      pruneAttempts(now);
-      attempts.set(k, { count: 1, since: now });
+  const verifyPassword = async (candidate) => {
+    if (typeof candidate !== 'string' || !expectedHash || candidate.length > 256) return false;
+    // Bound concurrent scrypt work so unauthenticated requests cannot saturate the CPU.
+    if (activeChecks >= MAX_CONCURRENT_PASSWORD_CHECKS) {
+      if (waiting.length >= MAX_QUEUED_PASSWORD_CHECKS) throw fail('Too many sign-in attempts. Try again later.', 429);
+      await new Promise((resolve) => waiting.push(resolve));
     } else {
-      prev.count++;
+      activeChecks++;
+    }
+    try {
+      const h = (await scryptAsync(candidate, salt, 32)).toString('hex');
+      return same(h, expectedHash);
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else activeChecks--;
     }
   };
 
-  const clearFail = (req) => attempts.delete(clientKey(req));
-
-  const verifyPassword = async (candidate) => {
-    if (typeof candidate !== 'string' || !expectedHash || candidate.length > 256) return false;
-    const h = (await scryptAsync(candidate, salt, 32)).toString('hex');
-    return same(h, expectedHash);
+  /**
+   * Check a password under the per-client failure budget. The attempt is reserved
+   * synchronously before any await, so concurrent requests cannot exceed the budget.
+   * Returns 'ok', 'invalid', or 'limited'.
+   */
+  const tryPassword = async (req, candidate) => {
+    const k = clientKey(req);
+    const now = Date.now();
+    let entry = attempts.get(k);
+    if (!entry || now - entry.since > LOGIN_WINDOW_MS) {
+      pruneAttempts(now);
+      entry = { count: 0, since: now };
+      attempts.set(k, entry);
+    }
+    if (entry.count >= LOGIN_MAX_FAILS) return 'limited';
+    entry.count++;
+    if (!(await verifyPassword(candidate))) return 'invalid';
+    if (attempts.get(k) === entry) attempts.delete(k);
+    return 'ok';
   };
 
   const signSession = () => {
     const payload = `${Date.now() + SESSION_TTL_MS}.${token().slice(0, 24)}`;
-    const sig = createHmac('sha256', sessionSecret()).update(payload).digest('hex');
+    const sig = createHmac('sha256', sessionKey).update(payload).digest('hex');
     return `${payload}.${sig}`;
   };
 
-  const revokeSession = (req) => {
+  const parseSession = (req) => {
     const raw = parseCookies(req.headers.cookie)[SESSION_COOKIE];
-    if (!raw) return;
+    if (!raw) return null;
     const parts = raw.split('.');
-    if (parts.length !== 3) return;
-    const exp = Number(parts[0]);
-    const nonce = parts[1];
+    if (parts.length !== 3) return null;
+    const [expStr, nonce, sig] = parts;
+    const exp = Number(expStr);
+    if (!Number.isFinite(exp) || Date.now() > exp) return null;
+    const expected = createHmac('sha256', sessionKey).update(`${expStr}.${nonce}`).digest('hex');
+    return same(sig, expected) ? { exp, nonce } : null;
+  };
+
+  const revokeSession = (req) => {
+    // Only authentic sessions are recorded, so forged cookies cannot flush real revocations.
+    const session = parseSession(req);
+    if (!session || revokedSessions.has(session.nonce)) return;
     const now = Date.now();
     for (const [k, e] of revokedSessions) {
       if (now > e) revokedSessions.delete(k);
@@ -202,23 +274,16 @@ function createAuth(cfg, adminPassword, { trustProxy = false } = {}) {
     while (revokedSessions.size >= 500) {
       revokedSessions.delete(revokedSessions.keys().next().value);
     }
-    if (Number.isFinite(exp) && exp > now) revokedSessions.set(nonce, exp);
+    revokedSessions.set(session.nonce, session.exp);
+    sessions.save();
   };
 
   const verifySession = (req) => {
-    const raw = parseCookies(req.headers.cookie)[SESSION_COOKIE];
-    if (!raw) return false;
-    const parts = raw.split('.');
-    if (parts.length !== 3) return false;
-    const [expStr, nonce, sig] = parts;
-    const exp = Number(expStr);
-    if (!Number.isFinite(exp) || Date.now() > exp) return false;
-    if (revokedSessions.has(nonce)) return false;
-    const expected = createHmac('sha256', sessionSecret()).update(`${expStr}.${nonce}`).digest('hex');
-    return same(sig, expected);
+    const session = parseSession(req);
+    return Boolean(session && !revokedSessions.has(session.nonce));
   };
 
-  return { clientKey, checkRateLimit, recordFail, clearFail, verifyPassword, signSession, revokeSession, verifySession };
+  return { clientKey, tryPassword, signSession, revokeSession, verifySession };
 }
 
 export async function launch({
@@ -234,7 +299,7 @@ export async function launch({
   const isRemote = mode === 'remote' || !isLoopbackHost;
   if (isRemote && adminPassword.length < 12) {
     throw new Error(
-      '远程模式必须设置至少 12 位的 MCP_SHELF_ADMIN_PASSWORD 环境变量以保护管理台。'
+      'Remote mode requires MCP_SHELF_ADMIN_PASSWORD with at least 12 characters to protect the admin console.'
     );
   }
   const accessTtlSeconds = oauthAccessTtlSecondsFromEnv();
@@ -248,7 +313,7 @@ export async function launch({
   const csrf = token();
   const startedAt = Date.now();
   const trustProxy = String(process.env.MCP_SHELF_TRUST_PROXY || '').toLowerCase() === 'true';
-  const auth = isRemote ? createAuth(cfg, adminPassword, { trustProxy }) : null;
+  const auth = isRemote ? createAuth(adminPassword, { trustProxy, dir }) : null;
   const oauthServer = new ShelfOAuthServer({
     cfg,
     auth,
@@ -386,7 +451,16 @@ export async function launch({
     return parts.join('; ');
   };
 
+  let warnedProxy = false;
   const server = http.createServer(async (req, res) => {
+    if (isRemote && !trustProxy && !warnedProxy && req.headers['x-forwarded-for']) {
+      warnedProxy = true;
+      console.error(
+        'MCP Shelf: requests arrive through a reverse proxy but MCP_SHELF_TRUST_PROXY is not enabled. ' +
+          'Sign-in rate limits are shared by every client and HTTPS is not detected. ' +
+          'Set MCP_SHELF_TRUST_PROXY=true when the port is reachable only through your proxy.'
+      );
+    }
     for (const [k, v] of Object.entries(security)) res.setHeader(k, v);
     if (isHttpsReq(req)) {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
@@ -400,7 +474,7 @@ export async function launch({
 
     const p = server.address().port;
     const h = req.headers.host;
-    const localHosts = ['127.0.0.1:' + p, 'localhost:' + p];
+    const localHosts = ['127.0.0.1:' + p, 'localhost:' + p, '[::1]:' + p];
     if (!h || /[\s/\\]/.test(h)) {
       return json(403, { error: 'Host not allowed.' });
     }
@@ -460,41 +534,6 @@ export async function launch({
         }
       }
 
-      // Lightweight SSE stream for stdio bridge to receive live tools/list_changed notifications
-      if (route === '/mcp-events') {
-        const access = resolveAccess(req.headers.authorization);
-        if (!access) {
-          res.setHeader('WWW-Authenticate', 'Bearer');
-          return json(401, { error: 'Bearer token required.' });
-        }
-        if (method !== 'GET') {
-          res.setHeader('Allow', 'GET');
-          return json(405, { error: 'Use GET for event stream.' });
-        }
-        req.setTimeout(0);
-        res.setTimeout(0);
-        res.writeHead(200, {
-          'Content-Type': 'text/event-stream; charset=utf-8',
-          'Cache-Control': 'no-cache, no-store',
-          Connection: 'keep-alive'
-        });
-        res.write(`event: ready\ndata: ${JSON.stringify({ fingerprint: cat.fingerprint() })}\n\n`);
-        const unsub = cat.onChange((fp) => {
-          if (!res.destroyed) {
-            res.write(`event: tools_changed\ndata: ${JSON.stringify({ fingerprint: fp })}\n\n`);
-          }
-        });
-        const keepAlive = setInterval(() => {
-          if (!res.destroyed) res.write(': ping\n\n');
-        }, 25_000);
-        keepAlive.unref();
-        res.once('close', () => {
-          clearInterval(keepAlive);
-          unsub();
-        });
-        return;
-      }
-
       const fwdHostRaw = trustProxy
         ? String(req.headers['x-forwarded-host'] || '').split(',')[0].trim()
         : '';
@@ -520,7 +559,7 @@ export async function launch({
       }
       if (method === 'POST' && route === '/oauth/authorize') {
         const result = await oauthServer.handleAuthorizeSubmit(req);
-        if (result.invalidPassword) {
+        if (result.retry) {
           const retryUrl = new URL('/oauth/authorize', 'http://' + h);
           retryUrl.searchParams.set('client_id', result.flow.clientId);
           retryUrl.searchParams.set('redirect_uri', result.flow.redirectUri);
@@ -529,8 +568,8 @@ export async function launch({
           retryUrl.searchParams.set('code_challenge_method', 'S256');
           if (result.flow.state) retryUrl.searchParams.set('state', result.flow.state);
           if (result.flow.resource) retryUrl.searchParams.set('resource', result.flow.resource);
-          const html = oauthServer.renderAuthorizePage(req, retryUrl, reqOrigin, 'Invalid admin password.');
-          res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8', 'Referrer-Policy': 'same-origin' });
+          const html = oauthServer.renderAuthorizePage(req, retryUrl, reqOrigin, result.error || 'Invalid admin password.');
+          res.writeHead(result.error ? 400 : 401, { 'Content-Type': 'text/html; charset=utf-8', 'Referrer-Policy': 'same-origin' });
           return res.end(html);
         }
         // Finish native form submissions on Shelf before navigating to the registered client callback.
@@ -636,15 +675,12 @@ export async function launch({
 
       if (method === 'POST' && route === '/api/auth/login') {
         if (!isRemote) return json(200, { ok: true, mode: 'local' });
-        if (!auth.checkRateLimit(req)) {
-          return json(429, { error: '登录尝试过于频繁，请 15 分钟后再试。' });
-        }
         const payload = await readBody(req);
-        if (!rec(payload) || !(await auth.verifyPassword(payload.password))) {
-          auth.recordFail(req);
-          return json(401, { error: '管理密码不正确。' });
+        const outcome = await auth.tryPassword(req, rec(payload) ? payload.password : undefined);
+        if (outcome === 'limited') {
+          return json(429, { error: 'Too many sign-in attempts. Try again in 15 minutes.' });
         }
-        auth.clearFail(req);
+        if (outcome !== 'ok') return json(401, { error: 'Incorrect admin password.' });
         res.setHeader('Set-Cookie', sessionCookieHeader(req, auth.signSession(), SESSION_TTL_MS / 1000));
         return json(200, { ok: true });
       }
@@ -658,7 +694,7 @@ export async function launch({
       }
 
       if (isRemote && !auth.verifySession(req)) {
-        return json(401, { error: '请先登录管理台。', auth_required: true });
+        return json(401, { error: 'Sign in to the admin console first.', auth_required: true });
       }
 
       if (method !== 'GET' && !same(req.headers['x-shelf-csrf'], csrf)) {
@@ -680,8 +716,8 @@ export async function launch({
           servers: cat.snapshot(),
           profiles: (cfg.get().profiles || []).map(({ token: _tok, ...rest }) => rest),
           templates: BUILTIN_TEMPLATES,
-          createBackup,
-  defaults,
+          version: APP_VERSION,
+          defaults,
           descriptions: cfg.get().descriptions,
           settings: cfg.get().settings,
           meta: meta.map(({ name, title }) => ({ name, title })),
@@ -820,10 +856,10 @@ export async function launch({
       if (method === 'POST' && route === '/api/tools/test') {
         const payload = await readBody(req);
         if (!rec(payload) || typeof payload.tool_id !== 'string' || !toolId.test(payload.tool_id)) {
-          throw fail('无效的 tool_id。');
+          throw fail('Invalid tool_id.');
         }
         const args = payload.arguments === undefined ? {} : payload.arguments;
-        if (!rec(args)) throw fail('参数必须是 JSON 对象。');
+        if (!rec(args)) throw fail('Arguments must be a JSON object.');
         const start = Date.now();
         const result = await cat.testCall({ tool_id: payload.tool_id, arguments: args });
         return json(200, { result, durationMs: Date.now() - start });
@@ -846,8 +882,8 @@ export async function launch({
       if (method === 'POST' && ['/api/demo', '/api/servers'].includes(route)) {
         const next = route === '/api/demo' ? demoSource([]) : cfg.prepareSource(await readBody(req));
         const now = cfg.get();
-        if (now.servers.length >= 40) throw fail('最多可配置 40 个连接。');
-        if (now.servers.some((s) => s.id === next.id)) throw fail('连接 ID 已存在。', 409);
+        if (now.servers.length >= 40) throw fail('Maximum 40 connections allowed.');
+        if (now.servers.some((s) => s.id === next.id)) throw fail('Connection ID already exists.', 409);
         cfg.save({ ...now, servers: [...now.servers, next] });
         cat.notifyIfChanged();
         if (route === '/api/demo') {
@@ -933,7 +969,7 @@ export async function launch({
       if (err.code === 'EADDRINUSE') {
         no(
           new Error(
-            `端口 ${host}:${port} 已被占用。请先停止现有 MCP Shelf 实例，或用 MCP_SHELF_PORT=<端口> 指定其他端口。`
+            `Port ${host}:${port} is already in use. Stop the running MCP Shelf instance or choose another port with MCP_SHELF_PORT=<port>.`
           )
         );
       } else {

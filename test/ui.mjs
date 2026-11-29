@@ -6,7 +6,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { chromium } from 'playwright-core';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { launch, httpClient } from '../src/main.mjs';
-import { profile as parseProfile } from '../src/config.mjs';
+import { APP_VERSION, profile as parseProfile } from '../src/config.mjs';
 
 function detectBrowser() {
   if (process.env.CHROMIUM_PATH) return process.env.CHROMIUM_PATH;
@@ -40,11 +40,16 @@ try {
   await p.getByRole('heading', { name: 'Connections', exact: true }).waitFor();
   assert.equal(await p.title(), 'MCP Shelf · Tool Workbench');
   assert.equal(await p.locator('#mode-label').textContent(), 'Local instance');
+  // Footer version comes from /api/state, not a hard-coded HTML badge.
+  assert.equal(await p.locator('#app-version').textContent(), 'v' + APP_VERSION);
+  assert.equal(await p.locator('nav').getAttribute('aria-label'), 'Workspace navigation');
 
   // Verify live i18n switching (en -> zh-CN -> en)
   await p.locator('#lang-select').selectOption('zh-CN');
   await p.getByRole('heading', { name: '连接管理', exact: true }).waitFor();
   assert.equal(await p.title(), 'MCP Shelf · 工具工作台');
+  assert.equal(await p.locator('nav').getAttribute('aria-label'), '工作区导航');
+  assert.equal(await p.locator('#lang-select').getAttribute('aria-label'), '界面语言');
   await p.locator('#lang-select').selectOption('en');
   await p.getByRole('heading', { name: 'Connections', exact: true }).waitFor();
 
@@ -100,6 +105,17 @@ try {
   const echo = p.locator('.tool').filter({ has: p.getByRole('heading', { name: 'demo/echo', exact: true }) });
   await echo.getByText('Allowed', { exact: true }).waitFor();
   await echo.getByText('Schema & Playground', { exact: true }).click();
+  // Unsaved override drafts survive the re-render triggered by Revoke/Allow, and focus
+  // returns to the logically same toggle button.
+  const echoDesc = echo.getByRole('textbox', { name: 'Override description for demo/echo' });
+  await echoDesc.fill('Unsaved draft text');
+  await echo.getByRole('button', { name: 'Revoke', exact: true }).click();
+  await echo.getByText('Blocked', { exact: true }).waitFor();
+  assert.equal(await echoDesc.inputValue(), 'Unsaved draft text');
+  assert.equal(await p.evaluate(() => document.activeElement?.dataset.key), 'allow:demo/echo');
+  await echo.getByRole('button', { name: 'Allow', exact: true }).click();
+  await echo.getByText('Allowed', { exact: true }).waitFor();
+  assert.equal(await echoDesc.inputValue(), 'Unsaved draft text');
   await echo.getByRole('textbox', { name: 'Override description for demo/echo' }).fill('Echo <img src=x onerror=alert(1)>');
   await echo.getByRole('button', { name: 'Save Description', exact: true }).click();
   await echo.getByText('Echo <img src=x onerror=alert(1)>', { exact: true }).waitFor();
@@ -139,6 +155,42 @@ try {
       .structuredContent,
     { echo: 'UI → MCP' }
   );
+
+  // Activity logs: Replay only for exact (non-lossy) argument previews, and open payload
+  // panels stay open across auto-refresh.
+  const fakeLog = (id, detail, argsPreview, argsLossy) => ({
+    id, at: new Date().toISOString(), source: 'agent', action: 'call_tool', target: 'demo/echo',
+    status: 'ok', durationMs: 1, detail, argsPreview, argsLossy, resultPreview: '{"ok":true}'
+  });
+  const fakeLogs = [
+    fakeLog(9002, 'lossy-entry', '{"token":"[redacted]"}', true),
+    fakeLog(9001, 'exact-entry', '{"text":"replay me"}', false)
+  ];
+  const fakeLogsRoute = async route => {
+    if (route.request().method() !== 'GET') return route.continue();
+    await route.fulfill({ json: { logs: [...fakeLogs] } });
+  };
+  await p.route('**/api/logs', fakeLogsRoute);
+  await p.getByRole('button', { name: /Activity/ }).click();
+  const lossyRow = p.locator('.log-row').filter({ hasText: 'lossy-entry' });
+  const exactRow = p.locator('.log-row').filter({ hasText: 'exact-entry' });
+  await lossyRow.getByText('Inspect payload', { exact: true }).click();
+  await lossyRow.getByText('Arguments were redacted or truncated; replay unavailable.', { exact: true }).waitFor();
+  assert.equal(await lossyRow.getByRole('button', { name: 'Open in Playground' }).count(), 0);
+  await exactRow.getByText('Inspect payload', { exact: true }).click();
+  await exactRow.getByRole('button', { name: 'Open in Playground', exact: true }).waitFor();
+  await p.getByRole('checkbox', { name: 'Auto-refresh (3s)' }).check();
+  fakeLogs.unshift(fakeLog(9003, 'newer-entry', '{"text":"later"}', false));
+  await p.locator('.log-row').filter({ hasText: 'newer-entry' }).waitFor({ timeout: 8000 });
+  assert.equal(await lossyRow.locator('details').evaluate(d => d.open), true);
+  assert.equal(await exactRow.locator('details').evaluate(d => d.open), true);
+  assert.equal(await p.getByText('3 / 3 entries', { exact: true }).count(), 1);
+  await p.getByRole('checkbox', { name: 'Auto-refresh (3s)' }).uncheck();
+  await exactRow.getByRole('button', { name: 'Open in Playground', exact: true }).click();
+  await p.getByRole('textbox', { name: 'JSON arguments for demo/echo' }).waitFor();
+  assert.equal(await p.getByRole('textbox', { name: 'JSON arguments for demo/echo' }).inputValue(), '{"text":"replay me"}');
+  await p.unroute('**/api/logs', fakeLogsRoute);
+  await p.getByRole('searchbox', { name: 'Search tools' }).fill('');
 
   // Activity logs view
   await p.getByRole('button', { name: /Activity/ }).click();
@@ -257,6 +309,45 @@ try {
   p.once('dialog', dialog => dialog.accept());
   await restoreButton.click();
   await p.getByText('MCP Shelf backup restored.', { exact: true }).waitFor();
+
+  // Mocked server responses: icon filtering, unknown setting values, non-JSON errors,
+  // and central handling of an expired admin session.
+  await p.setViewportSize({ width: 1360, height: 880 });
+  const decorate = async route => {
+    const response = await route.fetch();
+    const state = await response.json();
+    for (const tool of state.servers.find(s => s.id === 'demo')?.tools || []) {
+      tool.icons = tool.name === 'echo'
+        ? [{ src: 'https://example.com/icon.png' }]
+        : [{ src: 'data:image/png;base64,iVBORw0KGgo=' }];
+    }
+    state.settings = { ...state.settings, logLimit: 123, idleMinutes: 7 };
+    await route.fulfill({ response, json: state });
+  };
+  await p.route('**/api/state', decorate);
+  await p.goto(app.url + '/#tools');
+  await p.getByRole('heading', { name: 'demo/add', exact: true }).waitFor();
+  const cardOf = id => p.locator('.tool').filter({ has: p.getByRole('heading', { name: id, exact: true }) });
+  assert.equal(await cardOf('demo/echo').locator('img').count(), 0);
+  assert.equal(await cardOf('demo/add').locator('img.tool-icon').count(), 1);
+  await p.getByRole('button', { name: /Activity/ }).click();
+  assert.equal(await p.getByRole('combobox', { name: 'Max entries' }).inputValue(), '123');
+  assert.equal(await p.getByRole('combobox', { name: 'Stdio idle sleep' }).inputValue(), '7');
+  await p.unroute('**/api/state', decorate);
+
+  const htmlError = route => route.fulfill({ status: 502, contentType: 'text/html', body: '<html>bad gateway</html>' });
+  await p.route('**/api/logs', htmlError);
+  await p.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await p.locator('#toast').getByText(/^502\b/).waitFor();
+  await p.unroute('**/api/logs', htmlError);
+
+  const expiredMessage = 'Sign in to the admin console first.';
+  const expired = route => route.fulfill({ status: 401, json: { error: expiredMessage, auth_required: true } });
+  await p.route('**/api/settings', expired);
+  await p.getByRole('combobox', { name: 'Max entries' }).selectOption('50');
+  await p.getByRole('heading', { name: 'Sign in to MCP Shelf', exact: true }).waitFor();
+  assert.notEqual(await p.locator('#toast').textContent(), expiredMessage);
+  await p.unroute('**/api/settings', expired);
 
   const adminPassword = 'browser-test-password';
   oauthApp = await launch({ dir: path.join(dir, 'remote'), port: 0, mode: 'remote', host: '127.0.0.1', adminPassword });

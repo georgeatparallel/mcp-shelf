@@ -117,13 +117,19 @@ export class TaskManager {
       throw new McpError(ErrorCode.InvalidParams, `Unknown task: ${taskId}`);
     }
     if (rec.status === 'working') {
-      await Promise.race([
-        rec.done,
-        new Promise((_, reject) => {
-          if (signal?.aborted) reject(new Error('Aborted'));
-          signal?.addEventListener('abort', () => reject(new Error('Aborted')), { once: true });
-        })
-      ]);
+      let onAbort;
+      try {
+        await Promise.race([
+          rec.done,
+          new Promise((_, reject) => {
+            onAbort = () => reject(new Error('Aborted'));
+            if (signal?.aborted) onAbort();
+            signal?.addEventListener('abort', onAbort, { once: true });
+          })
+        ]);
+      } finally {
+        signal?.removeEventListener('abort', onAbort);
+      }
     }
     return rec.result || { content: [{ type: 'text', text: rec.statusMessage || rec.status }], isError: rec.status !== 'completed' };
   }

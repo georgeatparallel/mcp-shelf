@@ -17,7 +17,7 @@ npm run demo
 ```text
 src/
   main.mjs      # CLI entry (serve / demo / stdio / config) & public exports
-  server.mjs    # HTTP gateway, local/remote auth, admin API, /mcp & /mcp-events
+  server.mjs    # HTTP gateway, local/remote auth, admin API, /mcp (Streamable HTTP + list_changed stream)
   catalog.mjs   # Upstream pool, 60s cache, search, Ajv validation, logs & events
   config.mjs    # 0600 atomic config storage, validation, JSON/TOML importer
 ui/

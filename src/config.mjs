@@ -5,7 +5,7 @@ import { createCipheriv, createDecipheriv, randomBytes, timingSafeEqual } from '
 import { fileURLToPath } from 'node:url';
 
 export const APP_NAME = 'mcp-shelf';
-export const APP_VERSION = '0.8.16';
+export const APP_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const CONFIG_VERSION = 2;
 export const DEFAULT_PORT = 8787;
 export const CLI_PATH = fileURLToPath(new URL('./main.mjs', import.meta.url));
@@ -81,7 +81,7 @@ export const fail = (msg, status = 400) => Object.assign(new Error(msg), { statu
 export const limited = (x, label, n, required = false) => {
   if (x === undefined && !required) return '';
   if (typeof x !== 'string' || x.length > n || x.includes('\0') || (required && !x.trim())) {
-    throw fail('无效字段：' + label);
+    throw fail('Invalid field: ' + label);
   }
   return x.trim();
 };
@@ -89,7 +89,7 @@ export const limited = (x, label, n, required = false) => {
 export const array = (a, check, label, n) => {
   if (a === undefined) return [];
   if (!Array.isArray(a) || a.length > n || a.some((x) => typeof x !== 'string' || !check(x))) {
-    throw fail('无效字段：' + label);
+    throw fail('Invalid field: ' + label);
   }
   return a;
 };
@@ -128,7 +128,7 @@ export function normalizeSettings(v) {
 }
 
 export function descriptions(v) {
-  if (!rec(v)) throw fail('无效的描述设置');
+  if (!rec(v)) throw fail('Invalid meta-tool descriptions.');
   return Object.fromEntries(
     Object.entries(defaults).map(([k, d]) => [k, limited(v[k], k, 2400) || d])
   );
@@ -164,15 +164,15 @@ function remoteUrl(value, isPrivate = false) {
 
 export function source(v) {
   if (!rec(v) || typeof v.id !== 'string' || !serverId.test(v.id)) {
-    throw fail('连接 ID 需要小写字母开头，只能含小写字母、数字、横线和下划线。');
+    throw fail('Connection ID must start with a lowercase letter and contain only a-z, 0-9, -, _.');
   }
   const overrides = Object.create(null);
   const raw = v.overrides ?? {};
   if (!rec(raw) || Object.keys(raw).length > 500) {
-    throw fail('无效的工具描述');
+    throw fail('Invalid tool description overrides.');
   }
   for (const [k, val] of Object.entries(raw)) {
-    if (!toolName.test(k)) throw fail('无效的工具名');
+    if (!toolName.test(k)) throw fail('Invalid tool name in overrides.');
     const d = limited(val, k, 2400);
     if (d) overrides[k] = d;
   }
@@ -187,15 +187,15 @@ export function source(v) {
       approvedHashes[k] = val;
     }
   }
-  const allowlist = [...new Set(array(v.allowlist, (x) => toolName.test(x), '白名单', 500))];
+  const allowlist = [...new Set(array(v.allowlist, (x) => toolName.test(x), 'allowlist', 500))];
   // Keep approvedHashes pruned to tools currently in allowlist
   for (const k of Object.keys(approvedHashes)) {
     if (!allowlist.includes(k)) delete approvedHashes[k];
   }
   const common = {
     id: v.id,
-    label: limited(v.label, '显示名', 100) || v.id,
-    description: limited(v.description, '描述', 1000),
+    label: limited(v.label, 'label', 100) || v.id,
+    description: limited(v.description, 'description', 1000),
     transport: v.transport,
     enabled: v.enabled === true,
     allowlist,
@@ -203,17 +203,17 @@ export function source(v) {
     overrides
   };
   if (v.transport === 'stdio') {
-    const command = limited(v.command, '可执行文件', 1000, true);
-    const cwd = limited(v.cwd, '工作目录', 1500);
+    const command = limited(v.command, 'command', 1000, true);
+    const cwd = limited(v.cwd, 'cwd', 1500);
     if (/[\r\n]/.test(command) || (cwd && !path.isAbsolute(cwd))) {
-      throw fail('可执行文件须为单个命令，工作目录须为绝对路径。');
+      throw fail('The command must be a single executable and the working directory must be an absolute path.');
     }
     return {
       ...common,
       command,
       cwd,
-      args: array(v.args, (x) => x.length <= 4096 && !x.includes('\0'), '参数', 100),
-      envKeys: [...new Set(array(v.envKeys, isAllowedEnvName, '环境变量名', 50))]
+      args: array(v.args, (x) => x.length <= 4096 && !x.includes('\0'), 'args', 100),
+      envKeys: [...new Set(array(v.envKeys, isAllowedEnvName, 'envKeys', 50))]
     };
   }
   if (v.transport !== 'http' && v.transport !== 'sse') {
@@ -224,9 +224,9 @@ export function source(v) {
     typeof privateEndpoint !== 'string' || !sealedCredential.test(privateEndpoint)
   )) throw fail('Invalid encrypted remote URL.');
   const endpoint = privateEndpoint ? { url: '', privateEndpoint } : { url: remoteUrl(v.url) };
-  const bearerEnv = limited(v.bearerEnv, 'Bearer 变量名', 100);
+  const bearerEnv = limited(v.bearerEnv, 'bearerEnv', 100);
   if (bearerEnv && !isAllowedEnvName(bearerEnv)) {
-    throw fail('无效或受保护的 Bearer 环境变量名。');
+    throw fail('Invalid or protected Bearer environment variable name.');
   }
   const rawMode = v.authMode;
   const authMode =

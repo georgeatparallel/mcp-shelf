@@ -22,6 +22,9 @@ services:
       # Optional: your public HTTPS URL (for reverse-proxy Host/Origin checks, OAuth metadata and the MCP endpoint).
       # Leave empty when testing over plain HTTP or a raw IP; set to e.g. https://mcp.example.com behind Caddy/Nginx.
       MCP_SHELF_PUBLIC_URL: "${MCP_SHELF_PUBLIC_URL:-}"
+      # Trust X-Forwarded-For / -Proto / -Host from the reverse proxy. Safe here because the port above is bound
+      # to host loopback; without it every client shares one sign-in rate limit and HTTPS is not detected.
+      MCP_SHELF_TRUST_PROXY: "${MCP_SHELF_TRUST_PROXY:-true}"
       # Lifetime in seconds for newly issued MCP Shelf OAuth access tokens (default 24 hours).
       MCP_SHELF_OAUTH_ACCESS_TTL_SECONDS: "${MCP_SHELF_OAUTH_ACCESS_TTL_SECONDS:-86400}"
       # Pass upstream MCP credentials via env vars (never written into config.json):

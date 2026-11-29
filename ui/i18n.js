@@ -63,11 +63,9 @@ export async function setLocale(code, persist = true) {
 
 export function t(key, vars = {}) {
   const dict = loaded.get(current) || en;
-  let template = Object.hasOwn(dict, key) ? dict[key] : Object.hasOwn(en, key) ? en[key] : key;
-  for (const [k, v] of Object.entries(vars)) {
-    template = template.replaceAll(`{${k}}`, String(v));
-  }
-  return template;
+  const template = Object.hasOwn(dict, key) ? dict[key] : Object.hasOwn(en, key) ? en[key] : key;
+  // Single pass so substituted values containing `{name}` are never re-expanded.
+  return template.replace(/\{(\w+)\}/g, (match, name) => (Object.hasOwn(vars, name) ? String(vars[name]) : match));
 }
 
 export function applyStaticTranslations() {

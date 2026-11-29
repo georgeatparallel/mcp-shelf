@@ -24,8 +24,10 @@ function el(tag, attrs = {}, ...children) {
   return e;
 }
 
-const btn = (label, onclick, css = '') =>
-  el('button', { type: 'button', class: css, on: { click: onclick } }, label);
+// `key` is a stable identifier (data-key) used to restore focus to the logically
+// same control after a re-render replaces the DOM node.
+const btn = (label, onclick, css = '', key) =>
+  el('button', { type: 'button', class: css, 'data-key': key, on: { click: onclick } }, label);
 const pill = (label, cls = '') => el('span', { class: 'pill ' + cls }, label);
 const actions = (...children) => el('div', { class: 'actions' }, children);
 const panel = (title, extra, ...children) =>
@@ -86,10 +88,15 @@ let editing;
 let originButton;
 let busy = false;
 let needsLogin = false;
+let pendingFocusKey;
 
 const expandedTools = new Set();
 const tryArgsCache = new Map();
 const tryResults = new Map();
+// Unsaved override-description drafts keyed by tool_id; survive re-renders until saved.
+const descDrafts = new Map();
+// Activity log entries whose payload <details> the user opened, keyed by log id.
+const openLogDetails = new Set();
 
 async function request(route, method = 'GET', data) {
   const r = await fetch('/api/' + route, {
@@ -100,14 +107,53 @@ async function request(route, method = 'GET', data) {
     },
     body: data === undefined ? undefined : JSON.stringify(data)
   });
-  const j = await r.json();
+  const j = await r.json().catch(() => ({}));
   if (!r.ok) {
-    const err = Error(j.error || t('toast.requestFailed'));
+    const fallback = `${r.status} ${r.statusText}`.trim() || t('toast.requestFailed');
+    const err = Error((j && typeof j.error === 'string' && j.error) || fallback);
     err.status = r.status;
-    err.authRequired = !!j.auth_required;
+    err.authRequired = !!j?.auth_required;
+    if (r.status === 401 && err.authRequired) {
+      // Session expired or missing: switch to the sign-in screen once and let callers
+      // stop silently (err.handled) instead of toasting.
+      err.handled = true;
+      if (!needsLogin) renderLogin();
+    }
     throw err;
   }
   return j;
+}
+
+function failToast(err) {
+  if (!err?.handled) toast(err?.message || t('toast.requestFailed'), true);
+}
+
+function findByKey(root, key) {
+  if (!key) return null;
+  return [...root.querySelectorAll('[data-key]')].find((node) => node.dataset.key === key) || null;
+}
+
+// Re-render `container` via `fn` while keeping focus (and caret) on the logically
+// same control, identified by its data-key, if the focused node was replaced.
+function preserveFocus(container, fn) {
+  const active = document.activeElement;
+  const activeKey = active && container.contains(active) ? active.dataset?.key : undefined;
+  const key = pendingFocusKey || activeKey;
+  pendingFocusKey = undefined;
+  let caret = null;
+  if (activeKey && typeof active.selectionStart === 'number') {
+    caret = [active.selectionStart, active.selectionEnd];
+  }
+  fn();
+  if (!key || (active?.isConnected && key === activeKey)) return;
+  const next = findByKey(container, key);
+  if (!next) return;
+  next.focus({ preventScroll: true });
+  if (caret && key === activeKey && typeof next.setSelectionRange === 'function') {
+    try {
+      next.setSelectionRange(caret[0], caret[1]);
+    } catch {}
+  }
 }
 
 function updateInstanceChrome() {
@@ -124,6 +170,10 @@ function updateInstanceChrome() {
   if (modeLabel) {
     modeLabel.textContent = t(remote ? 'footer.remote' : 'footer.local');
   }
+  const versionLabel = $('#app-version');
+  if (versionLabel && !needsLogin && state?.version) {
+    versionLabel.textContent = `v${state.version}`;
+  }
 }
 
 async function load() {
@@ -138,7 +188,7 @@ function syncDiscovery() {
   if (needsLogin || !discoveryPending || !['sources', 'tools'].includes(view)) return;
 
   const canRefresh = () =>
-    !busy && !document.hidden && !document.querySelector('dialog[open]') &&
+    !busy && !needsLogin && !document.hidden && !document.querySelector('dialog[open]') &&
     !document.activeElement?.closest('.tool textarea');
   discoveryTimer = setTimeout(async () => {
     if (canRefresh()) {
@@ -153,11 +203,11 @@ function syncDiscovery() {
           });
         if (state === previous && changed && canRefresh()) {
           state = next;
-          if (view === 'tools') toolRows($('#tool-results'));
+          if (view === 'tools') preserveFocus($('#content'), () => toolRows($('#tool-results')));
           if (view === 'sources') render();
         }
-      } catch (err) {
-        if (err.authRequired) renderLogin();
+      } catch {
+        // 401 is handled centrally by request(); other errors retry on the next tick.
       }
     }
     syncDiscovery();
@@ -180,29 +230,69 @@ function toast(message, bad = false) {
   }, 4000);
 }
 
+async function reloadView() {
+  await load();
+  if (view === 'logs') await loadLogs();
+  render();
+}
+
 async function run(e, fn, message) {
-  if (busy) return;
-  busy = true;
   const target = e?.currentTarget;
+  if (busy) {
+    pendingFocusKey = undefined;
+    toast(t('toast.busy'));
+    return;
+  }
+  busy = true;
   if (target) target.disabled = true;
+  pendingFocusKey = pendingFocusKey || target?.dataset?.key;
   try {
-    const out = await fn();
-    await load();
-    if (view === 'logs') await loadLogs();
-    render();
-    const msg = typeof message === 'function' ? message(out) : message;
-    if (msg) toast(msg);
-  } catch (err) {
+    let out;
     try {
-      await load();
-      render();
-    } catch {}
-    toast(err.message, true);
+      out = await fn();
+    } catch (err) {
+      if (err.handled) return;
+      try {
+        await reloadView();
+      } catch {}
+      toast(err.message, true);
+      return;
+    }
+    const msg = typeof message === 'function' ? message(out) : message;
+    try {
+      await reloadView();
+    } catch (err) {
+      // The action itself succeeded; only the follow-up refresh failed.
+      if (err.handled) return;
+      toast(msg ? t('toast.reloadFailed', { message: msg, error: err.message }) : err.message, true);
+      return;
+    }
+    if (msg) toast(msg);
   } finally {
     busy = false;
+    pendingFocusKey = undefined;
     if (target) target.disabled = false;
   }
 }
+
+// Button that disables itself while `fn` runs and toasts any error.
+const asyncBtn = (label, fn, cls = '', key) =>
+  btn(
+    label,
+    async (e) => {
+      const target = e.currentTarget;
+      target.disabled = true;
+      try {
+        await fn(e);
+      } catch (err) {
+        failToast(err);
+      } finally {
+        target.disabled = false;
+      }
+    },
+    cls,
+    key
+  );
 
 const update = ({ tools, status, error, missingEnvKeys, oauthStatus, ...s }, more) =>
   request('servers/' + s.id, 'PUT', { ...s, ...more });
@@ -302,50 +392,45 @@ function sources() {
             )
           : null,
         s.enabled && s.authMode === 'oauth' && s.oauthStatus !== 'connected'
-          ? btn(
+          ? asyncBtn(
               t('sources.oauthSignIn'),
-              async (e) => {
-                const target = e.currentTarget;
-                target.disabled = true;
-                try {
-                  const res = await request('servers/' + s.id + '/oauth/start', 'POST');
-                  if (res.status === 'authorized') {
-                    await load();
-                    render();
-                    toast(t('toast.oauthAuthorized'));
-                  } else if (res.authorizeUrl) {
-                    const u = new URL(res.authorizeUrl);
-                    const safe =
-                      u.protocol === 'https:' ||
-                      (u.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname));
-                    if (!safe) throw new Error('Blocked unsafe OAuth redirect URL.');
-                    window.open(u.href, '_blank', 'noopener,noreferrer');
-                    toast(t('toast.oauthStarted'));
-                  }
-                } catch (err) {
-                  toast(err.message, true);
-                } finally {
-                  target.disabled = false;
+              async () => {
+                const res = await request('servers/' + s.id + '/oauth/start', 'POST');
+                if (res.status === 'authorized') {
+                  await load();
+                  render();
+                  toast(t('toast.oauthAuthorized'));
+                } else if (res.authorizeUrl) {
+                  const u = new URL(res.authorizeUrl);
+                  const safe =
+                    u.protocol === 'https:' ||
+                    (u.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname));
+                  if (!safe) throw new Error(t('toast.oauthUnsafeUrl'));
+                  window.open(u.href, '_blank', 'noopener,noreferrer');
+                  toast(t('toast.oauthStarted'));
                 }
               },
-              'mini primary'
+              'mini primary',
+              'oauth:' + s.id
             )
           : null,
         s.authMode === 'oauth' && s.oauthStatus === 'connected'
           ? btn(
               t('sources.oauthSignOut'),
               (e) => run(e, () => request('servers/' + s.id + '/oauth/logout', 'POST'), t('toast.oauthCleared')),
-              'mini'
+              'mini',
+              'oauth:' + s.id
             )
           : null,
         s.enabled
           ? btn(
               t('sources.refresh'),
               (e) => run(e, () => request('servers/' + s.id + '/refresh', 'POST'), t('toast.refreshed')),
-              'mini'
+              'mini',
+              'refresh:' + s.id
             )
           : null,
-        btn(t('sources.edit'), (e) => openEditor(s, e.currentTarget), 'mini'),
+        btn(t('sources.edit'), (e) => openEditor(s, e.currentTarget), 'mini', 'edit:' + s.id),
         btn(
           s.enabled ? t('sources.disable') : t('sources.enable'),
           (e) =>
@@ -354,7 +439,8 @@ function sources() {
               () => update(s, { enabled: !s.enabled }),
               s.enabled ? t('toast.disabled') : t('toast.enabled')
             ),
-          'mini'
+          'mini',
+          'toggle:' + s.id
         )
       )
     );
@@ -362,24 +448,24 @@ function sources() {
 
   const panelExtra = actions(
     el('span', { class: 'sub' }, t('sources.count', { count: all.length })),
-    btn(
+    asyncBtn(
       t('backup.download'),
       async () => {
-        try {
-          const data = await request('backup');
-          const blob = new Blob([JSON.stringify(data) + '\n'], { type: 'application/json' });
-          const url = URL.createObjectURL(blob);
-          const link = el('a', { href: url, download: 'mcp-shelf-backup.json' });
-          link.click();
-          URL.revokeObjectURL(url);
-          toast(t('backup.downloaded'));
-        } catch (err) {
-          toast(err.message, true);
-        }
+        const data = await request('backup');
+        const blob = new Blob([JSON.stringify(data) + '\n'], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const link = el('a', { href: url, download: 'mcp-shelf-backup.json', hidden: '' });
+        document.body.append(link);
+        link.click();
+        link.remove();
+        // Revoke later: some browsers start the download asynchronously after click().
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        toast(t('backup.downloaded'));
       },
-      'mini'
+      'mini',
+      'backup-download'
     ),
-    btn(t('backup.restore'), (e) => openRestore(e.currentTarget), 'mini'),
+    btn(t('backup.restore'), (e) => openRestore(e.currentTarget), 'mini', 'backup-restore'),
     hasEnabled
       ? btn(
           t('sources.refreshAll'),
@@ -392,7 +478,8 @@ function sources() {
                 return t('toast.refreshedAll', { total: res.results?.length || 0, ready: okCount });
               }
             ),
-          'mini'
+          'mini',
+          'refresh-all'
         )
       : null
   );
@@ -403,9 +490,9 @@ function sources() {
       t('sources.title'),
       t('sources.sub'),
       actions(
-        btn(t('import.open'), (e) => openImport(e.currentTarget)),
-        btn(t('sources.templates'), (e) => openTemplates(e.currentTarget)),
-        btn(t('sources.add'), (e) => openEditor(null, e.currentTarget), 'primary')
+        btn(t('import.open'), (e) => openImport(e.currentTarget), '', 'import-open'),
+        btn(t('sources.templates'), (e) => openTemplates(e.currentTarget), '', 'templates-open'),
+        btn(t('sources.add'), (e) => openEditor(null, e.currentTarget), 'primary', 'add-source')
       )
     ),
     metrics,
@@ -424,23 +511,264 @@ function sources() {
   ];
 }
 
-function batchToggle(rows, allow) {
+// Applies an allow/revoke to many tools. The server's PUT expects the full source
+// object, so re-read state first and build each PUT from fresh server objects instead
+// of the (possibly stale) objects captured when the catalog was rendered.
+async function batchToggle(rows, allow) {
+  await load();
   const byServer = new Map();
-  for (const { s, tl } of rows) {
-    if (!s.enabled) continue;
+  for (const { s: stale, tl } of rows) {
+    const s = state.servers.find((x) => x.id === stale.id);
+    if (!s?.enabled) continue;
     const set = byServer.get(s.id) || { s, names: new Set(s.allowlist) };
     if (allow) set.names.add(tl.name);
     else set.names.delete(tl.name);
     byServer.set(s.id, set);
   }
-  const tasks = [];
   for (const { s, names } of byServer.values()) {
     const next = [...names];
     if (next.length !== s.allowlist.length || next.some((x) => !s.allowlist.includes(x))) {
-      tasks.push(() => update(s, { allowlist: next }));
+      await update(s, { allowlist: next });
     }
   }
-  return tasks;
+}
+
+function toolCard(s, tl) {
+  const has = s.allowlist.includes(tl.name);
+  const isOpen = expandedTools.has(tl.tool_id);
+  const area = el('textarea', {
+    'aria-label': t('tools.customDescAria', { toolId: tl.tool_id }),
+    'data-key': 'desc:' + tl.tool_id,
+    value: descDrafts.has(tl.tool_id) ? descDrafts.get(tl.tool_id) : s.overrides[tl.name] || '',
+    maxlength: 2400,
+    rows: 3,
+    placeholder: t('tools.customDescPlaceholder'),
+    on: {
+      input: (e) => {
+        descDrafts.set(tl.tool_id, e.target.value);
+      }
+    }
+  });
+
+  const defaultArgs = tryArgsCache.has(tl.tool_id)
+    ? tryArgsCache.get(tl.tool_id)
+    : skeletonFromSchema(tl.inputSchema);
+  let tryBtn;
+  const tryInput = el('textarea', {
+    'aria-label': t('tools.tryAria', { toolId: tl.tool_id }),
+    'data-key': 'try:' + tl.tool_id,
+    class: 'mono',
+    rows: 3,
+    value: defaultArgs,
+    on: {
+      input: (e) => {
+        tryArgsCache.set(tl.tool_id, e.target.value);
+      },
+      keydown: (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+          e.preventDefault();
+          tryBtn?.click();
+        }
+      }
+    }
+  });
+
+  const resultBox = el('div');
+  const renderTryResult = () => {
+    const res = tryResults.get(tl.tool_id);
+    if (!res) {
+      resultBox.replaceChildren();
+      return;
+    }
+    const isErr = res.isError || res.result?.isError;
+    resultBox.replaceChildren(
+      el(
+        'div',
+        { class: 'try-result' + (isErr ? ' err' : '') },
+        el(
+          'div',
+          {},
+          el('strong', {}, isErr ? t('tools.tryErr') : t('tools.tryOk')),
+          res.durationMs != null ? ` · ${res.durationMs} ms` : ''
+        ),
+        el('pre', {}, typeof res.body === 'string' ? res.body : JSON.stringify(res.body, null, 2))
+      )
+    );
+  };
+  renderTryResult();
+
+  const resetArgsBtn = btn(
+    t('tools.tryReset'),
+    () => {
+      const sk = skeletonFromSchema(tl.inputSchema);
+      tryInput.value = sk;
+      tryArgsCache.set(tl.tool_id, sk);
+    },
+    'mini',
+    'try-reset:' + tl.tool_id
+  );
+
+  tryBtn = btn(
+    t('tools.tryRun'),
+    async (e) => {
+      let parsedArgs;
+      try {
+        parsedArgs = JSON.parse(tryInput.value.trim() || '{}');
+        if (!parsedArgs || typeof parsedArgs !== 'object' || Array.isArray(parsedArgs)) {
+          throw Error(t('tools.tryMustObj'));
+        }
+      } catch (err) {
+        tryResults.set(tl.tool_id, {
+          isError: true,
+          body: t('tools.tryInvalidJson', { error: err.message })
+        });
+        renderTryResult();
+        return;
+      }
+      const target = e.currentTarget;
+      target.disabled = true;
+      try {
+        const res = await request('tools/test', 'POST', {
+          tool_id: tl.tool_id,
+          arguments: parsedArgs
+        });
+        tryResults.set(tl.tool_id, {
+          isError: !!res.result?.isError,
+          durationMs: res.durationMs,
+          result: res.result,
+          body: res.result?.structuredContent ?? res.result?.content ?? res.result
+        });
+        renderTryResult();
+      } catch (err) {
+        if (err.handled) return;
+        tryResults.set(tl.tool_id, { isError: true, body: err.message });
+        renderTryResult();
+      } finally {
+        target.disabled = false;
+      }
+    },
+    'mini',
+    'try-run:' + tl.tool_id
+  );
+
+  const detailsEl = el(
+    'details',
+    {
+      open: isOpen,
+      on: {
+        toggle: (e) => {
+          if (e.currentTarget.open) expandedTools.add(tl.tool_id);
+          else expandedTools.delete(tl.tool_id);
+        }
+      }
+    },
+    el('summary', { 'data-key': 'details:' + tl.tool_id }, t('tools.details')),
+    el(
+      'p',
+      { class: 'sub' },
+      tl.schemaHash
+        ? t('tools.inputSchemaHash', { hash: tl.schemaHash })
+        : t('tools.inputSchema')
+    ),
+    el('pre', { class: 'snippet' }, JSON.stringify(tl.inputSchema, null, 2)),
+    tl.outputSchema
+      ? el(
+          'div',
+          {},
+          el('p', { class: 'sub' }, t('tools.outputSchema')),
+          el('pre', { class: 'snippet' }, JSON.stringify(tl.outputSchema, null, 2))
+        )
+      : null,
+    el('label', {}, t('tools.customDesc'), area),
+    btn(
+      t('tools.saveDesc'),
+      (e) =>
+        run(
+          e,
+          async () => {
+            await update(s, { overrides: { ...s.overrides, [tl.name]: area.value } });
+            descDrafts.delete(tl.tool_id);
+          },
+          t('toast.descSaved')
+        ),
+      'mini',
+      'save-desc:' + tl.tool_id
+    ),
+    s.enabled
+      ? el(
+          'div',
+          { class: 'try-box' },
+          el(
+            'div',
+            { class: 'try-head' },
+            el('span', { class: 'sub' }, t('tools.tryTitle')),
+            actions(resetArgsBtn, tryBtn)
+          ),
+          tryInput,
+          resultBox
+        )
+      : null
+  );
+
+  // Only inline data: image icons are rendered; remote icon URLs are ignored so the
+  // admin UI never makes third-party requests (CSP is img-src 'self' data:).
+  const icon = Array.isArray(tl.icons)
+    ? tl.icons.find((i) => typeof i?.src === 'string' && i.src.startsWith('data:image/'))
+    : undefined;
+  const allowed = has && s.enabled && !tl.schemaDrifted;
+
+  return el(
+    'article',
+    { class: 'tool' },
+    el(
+      'div',
+      { class: 'tool-top' },
+      el(
+        'div',
+        {},
+        el(
+          'div',
+          { class: 'tool-title' },
+          icon ? el('img', { class: 'tool-icon', src: icon.src, alt: '' }) : null,
+          el('h2', { class: 'mono' }, tl.tool_id),
+          tl.title ? el('span', { class: 'sub' }, tl.title) : null,
+          tl.schemaDrifted
+            ? el('span', { class: 'pill warn', title: t('tools.schemaDriftedTip') }, t('tools.schemaDrifted'))
+            : null,
+          ...annotationBadges(tl.annotations)
+        ),
+        el('p', {}, tl.description || t('tools.noDesc'))
+      ),
+      actions(
+        pill(allowed ? t('tools.allowed') : t('tools.blocked'), allowed ? 'ok' : tl.schemaDrifted ? 'warn' : ''),
+        tl.schemaDrifted
+          ? btn(
+              t('tools.reapprove'),
+              (e) => run(e, () => update(s, { reapproveTool: tl.name }), t('toast.reapproved')),
+              'mini primary',
+              'reapprove:' + tl.tool_id
+            )
+          : null,
+        btn(
+          has ? t('tools.revoke') : t('tools.allow'),
+          (e) =>
+            run(
+              e,
+              () =>
+                update(s, {
+                  allowlist: has
+                    ? s.allowlist.filter((n) => n !== tl.name)
+                    : [...s.allowlist, tl.name]
+                }),
+              has ? t('toast.revoked') : t('toast.allowed')
+            ),
+          'mini',
+          'allow:' + tl.tool_id
+        )
+      )
+    ),
+    detailsEl
+  );
 }
 
 function toolRows(body) {
@@ -484,16 +812,10 @@ function toolRows(body) {
           t('tools.allowAll'),
           (e) => {
             if (!confirm(t('tools.confirmAllowAll', { count: enabledRows.length }))) return;
-            const tasks = batchToggle(enabledRows, true);
-            run(
-              e,
-              async () => {
-                for (const fn of tasks) await fn();
-              },
-              t('toast.batchAllowed')
-            );
+            run(e, () => batchToggle(enabledRows, true), t('toast.batchAllowed'));
           },
-          'mini'
+          'mini',
+          'allow-all'
         )
       : null,
     canRevokeAny
@@ -501,16 +823,10 @@ function toolRows(body) {
           t('tools.revokeAll'),
           (e) => {
             if (!confirm(t('tools.confirmRevokeAll'))) return;
-            const tasks = batchToggle(enabledRows, false);
-            run(
-              e,
-              async () => {
-                for (const fn of tasks) await fn();
-              },
-              t('toast.batchRevoked')
-            );
+            run(e, () => batchToggle(enabledRows, false), t('toast.batchRevoked'));
           },
-          'mini'
+          'mini',
+          'revoke-all'
         )
       : null
   );
@@ -521,223 +837,7 @@ function toolRows(body) {
       headExtra,
       discoveryNote ? el('p', { class: 'inside sub', role: 'status' }, discoveryNote) : null,
       rows.length
-        ? rows.slice(0, 300).map(({ s, tl }) => {
-            const has = s.allowlist.includes(tl.name);
-            const isOpen = expandedTools.has(tl.tool_id);
-            const area = el('textarea', {
-              'aria-label': t('tools.customDescAria', { toolId: tl.tool_id }),
-              value: s.overrides[tl.name] || '',
-              maxlength: 2400,
-              rows: 3,
-              placeholder: t('tools.customDescPlaceholder')
-            });
-
-            const defaultArgs = tryArgsCache.has(tl.tool_id)
-              ? tryArgsCache.get(tl.tool_id)
-              : skeletonFromSchema(tl.inputSchema);
-            let tryBtn;
-            const tryInput = el('textarea', {
-              'aria-label': t('tools.tryAria', { toolId: tl.tool_id }),
-              class: 'mono',
-              rows: 3,
-              value: defaultArgs,
-              on: {
-                input: (e) => {
-                  tryArgsCache.set(tl.tool_id, e.target.value);
-                },
-                keydown: (e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                    e.preventDefault();
-                    tryBtn?.click();
-                  }
-                }
-              }
-            });
-
-            const resultBox = el('div');
-            const renderTryResult = () => {
-              const res = tryResults.get(tl.tool_id);
-              if (!res) {
-                resultBox.replaceChildren();
-                return;
-              }
-              const isErr = res.isError || res.result?.isError;
-              resultBox.replaceChildren(
-                el(
-                  'div',
-                  { class: 'try-result' + (isErr ? ' err' : '') },
-                  el(
-                    'div',
-                    {},
-                    el('strong', {}, isErr ? t('tools.tryErr') : t('tools.tryOk')),
-                    res.durationMs != null ? ` · ${res.durationMs} ms` : ''
-                  ),
-                  el('pre', {}, typeof res.body === 'string' ? res.body : JSON.stringify(res.body, null, 2))
-                )
-              );
-            };
-            renderTryResult();
-
-            const resetArgsBtn = btn(
-              t('tools.tryReset'),
-              () => {
-                const sk = skeletonFromSchema(tl.inputSchema);
-                tryInput.value = sk;
-                tryArgsCache.set(tl.tool_id, sk);
-              },
-              'mini'
-            );
-
-            tryBtn = btn(
-              t('tools.tryRun'),
-              async (e) => {
-                let parsedArgs;
-                try {
-                  parsedArgs = JSON.parse(tryInput.value.trim() || '{}');
-                  if (!parsedArgs || typeof parsedArgs !== 'object' || Array.isArray(parsedArgs)) {
-                    throw Error(t('tools.tryMustObj'));
-                  }
-                } catch (err) {
-                  tryResults.set(tl.tool_id, {
-                    isError: true,
-                    body: t('tools.tryInvalidJson', { error: err.message })
-                  });
-                  renderTryResult();
-                  return;
-                }
-                const target = e.currentTarget;
-                target.disabled = true;
-                try {
-                  const res = await request('tools/test', 'POST', {
-                    tool_id: tl.tool_id,
-                    arguments: parsedArgs
-                  });
-                  tryResults.set(tl.tool_id, {
-                    isError: !!res.result?.isError,
-                    durationMs: res.durationMs,
-                    result: res.result,
-                    body: res.result?.structuredContent ?? res.result?.content ?? res.result
-                  });
-                  renderTryResult();
-                } catch (err) {
-                  tryResults.set(tl.tool_id, { isError: true, body: err.message });
-                  renderTryResult();
-                } finally {
-                  target.disabled = false;
-                }
-              },
-              'mini'
-            );
-
-            const detailsEl = el(
-              'details',
-              {
-                open: isOpen,
-                on: {
-                  toggle: (e) => {
-                    if (e.currentTarget.open) expandedTools.add(tl.tool_id);
-                    else expandedTools.delete(tl.tool_id);
-                  }
-                }
-              },
-              el('summary', {}, t('tools.details')),
-              el(
-                'p',
-                { class: 'sub' },
-                tl.schemaHash
-                  ? t('tools.inputSchemaHash', { hash: tl.schemaHash })
-                  : t('tools.inputSchema')
-              ),
-              el('pre', { class: 'snippet' }, JSON.stringify(tl.inputSchema, null, 2)),
-              tl.outputSchema
-                ? el(
-                    'div',
-                    {},
-                    el('p', { class: 'sub' }, t('tools.outputSchema')),
-                    el('pre', { class: 'snippet' }, JSON.stringify(tl.outputSchema, null, 2))
-                  )
-                : null,
-              el('label', {}, t('tools.customDesc'), area),
-              btn(
-                t('tools.saveDesc'),
-                (e) =>
-                  run(
-                    e,
-                    () => update(s, { overrides: { ...s.overrides, [tl.name]: area.value } }),
-                    t('toast.descSaved')
-                  ),
-                'mini'
-              ),
-              s.enabled
-                ? el(
-                    'div',
-                    { class: 'try-box' },
-                    el(
-                      'div',
-                      { class: 'try-head' },
-                      el('span', { class: 'sub' }, t('tools.tryTitle')),
-                      actions(resetArgsBtn, tryBtn)
-                    ),
-                    tryInput,
-                    resultBox
-                  )
-                : null
-            );
-
-            return el(
-              'article',
-              { class: 'tool' },
-              el(
-                'div',
-                { class: 'tool-top' },
-                el(
-                  'div',
-                  {},
-                  el(
-                    'div',
-                    { class: 'tool-title' },
-                    tl.icons?.[0]?.src
-                      ? el('img', { class: 'tool-icon', src: tl.icons[0].src, alt: '' })
-                      : null,
-                    el('h2', { class: 'mono' }, tl.tool_id),
-                    tl.title ? el('span', { class: 'sub' }, tl.title) : null,
-                    tl.schemaDrifted ? pill(t('tools.schemaDrifted'), 'warn') : null,
-                    ...annotationBadges(tl.annotations)
-                  ),
-                  el('p', {}, tl.description || t('tools.noDesc'))
-                ),
-                actions(
-                  pill(
-                    has && s.enabled && !tl.schemaDrifted ? t('tools.allowed') : t('tools.blocked'),
-                    has && s.enabled && !tl.schemaDrifted ? 'ok' : tl.schemaDrifted ? 'warn' : ''
-                  ),
-                  tl.schemaDrifted
-                    ? btn(
-                        t('tools.reapprove'),
-                        (e) => run(e, () => update(s, { reapproveTool: tl.name }), t('toast.reapproved')),
-                        'mini primary'
-                      )
-                    : null,
-                  btn(
-                    has ? t('tools.revoke') : t('tools.allow'),
-                    (e) =>
-                      run(
-                        e,
-                        () =>
-                          update(s, {
-                            allowlist: has
-                              ? s.allowlist.filter((n) => n !== tl.name)
-                              : [...s.allowlist, tl.name]
-                          }),
-                        has ? t('toast.revoked') : t('toast.allowed')
-                      ),
-                    'mini'
-                  )
-                )
-              ),
-              detailsEl
-            );
-          })
+        ? rows.slice(0, 300).map(({ s, tl }) => toolCard(s, tl))
         : !isReading ? empty(t('tools.emptyTitle'), t('tools.emptyDesc')) : null
     )
   );
@@ -749,6 +849,7 @@ function tools() {
   const input = el('input', {
     type: 'search',
     'aria-label': t('tools.searchAria'),
+    'data-key': 'tools-search',
     placeholder: t('tools.searchPlaceholder'),
     value: q,
     on: {
@@ -762,6 +863,7 @@ function tools() {
     'select',
     {
       'aria-label': t('tools.filterServerAria'),
+      'data-key': 'tools-filter',
       on: {
         change: (e) => {
           filter = e.target.value;
@@ -778,6 +880,7 @@ function tools() {
     { class: 'check' },
     el('input', {
       type: 'checkbox',
+      'data-key': 'tools-allow-only',
       checked: allowOnly,
       on: {
         change: (e) => {
@@ -795,102 +898,165 @@ function tools() {
   ];
 }
 
+const logsSignature = (list) => `${list.length}:${list[0]?.id ?? ''}`;
+
+// True while the user is working inside the content area (choosing an option,
+// typing, or selecting log text to copy), so polling should not touch the DOM.
+function userIsInteracting() {
+  const content = $('#content');
+  const active = document.activeElement;
+  if (active && content.contains(active) && active.matches('select, textarea, input:not([type=checkbox])')) {
+    return true;
+  }
+  const sel = document.getSelection();
+  return !!(sel && !sel.isCollapsed && sel.anchorNode && content.contains(sel.anchorNode));
+}
+
 function syncLogPolling() {
   clearInterval(logPollTimer);
   logPollTimer = null;
-  if (view === 'logs' && logAutoRefresh) {
+  if (view === 'logs' && logAutoRefresh && !needsLogin) {
     logPollTimer = setInterval(async () => {
-      if (document.hidden || view !== 'logs') return;
+      if (document.hidden || view !== 'logs' || busy || needsLogin || userIsInteracting()) return;
+      const before = logsSignature(logs);
+      const wasEmpty = logs.length === 0;
       try {
         await loadLogs();
-        render();
-      } catch {}
+      } catch {
+        return; // 401 is handled centrally; transient errors retry next tick.
+      }
+      if (view !== 'logs' || logsSignature(logs) === before) return;
+      // The hero's Clear button depends on whether any entries exist.
+      if (wasEmpty !== (logs.length === 0) || !$('#log-list')) render();
+      else updateLogList();
     }, 3000);
   }
 }
 
-function logsView() {
-  const formatTime = (iso) => {
-    try {
-      return new Date(iso).toLocaleTimeString(getLocale(), { hour12: false });
-    } catch {
-      return iso;
-    }
-  };
+function formatLogTime(iso) {
+  try {
+    return new Date(iso).toLocaleTimeString(getLocale(), { hour12: false });
+  } catch {
+    return iso;
+  }
+}
 
-  const filtered = logs.filter((item) => !logSourceFilter || item.source === logSourceFilter);
-
-  const rows = filtered.map((item) => {
-    const [labelKey, cls] = logStatuses[item.status] || [item.status, ''];
-    const hasPayload = Boolean(item.argsPreview || item.resultPreview);
-    return el(
-      'article',
-      { class: 'log-row' },
+function logRow(item) {
+  const [labelKey, cls] = logStatuses[item.status] || [item.status, ''];
+  const hasPayload = Boolean(item.argsPreview || item.resultPreview);
+  const canReplay = item.action === 'call_tool' && item.argsPreview;
+  return el(
+    'article',
+    { class: 'log-row' },
+    el(
+      'div',
+      { class: 'log-row-head' },
       el(
         'div',
-        { class: 'log-row-head' },
+        { class: 'log-main' },
         el(
           'div',
-          { class: 'log-main' },
-          el(
-            'div',
-            { class: 'log-title' },
-            pill(item.source === 'playground' ? t('log.source.playground') : t('log.source.agent')),
-            el('strong', { class: 'mono' }, item.action),
-            el('code', { class: 'sub' }, item.target)
-          ),
-          item.detail ? el('div', { class: 'sub' }, item.detail) : null
+          { class: 'log-title' },
+          pill(item.source === 'playground' ? t('log.source.playground') : t('log.source.agent')),
+          el('strong', { class: 'mono' }, item.action),
+          el('code', { class: 'sub' }, item.target)
         ),
-        el(
-          'div',
-          { class: 'log-meta' },
-          pill(t(labelKey), cls),
-          el('span', { class: 'mono' }, `${item.durationMs} ms`),
-          el('span', { class: 'mono' }, formatTime(item.at))
-        )
+        item.detail ? el('div', { class: 'sub' }, item.detail) : null
       ),
-      hasPayload
-        ? el(
-            'details',
-            { class: 'log-details' },
-            el('summary', {}, t('logs.detailsToggle')),
-            item.argsPreview
-              ? el('div', {}, el('div', { class: 'sub' }, t('logs.argsLabel')), el('pre', { class: 'snippet' }, item.argsPreview))
-              : null,
-            item.resultPreview
-              ? el(
-                  'div',
-                  {},
-                  el('div', { class: 'sub' }, t('logs.resultLabel')),
-                  el('pre', { class: 'snippet' }, item.resultPreview)
-                )
-              : null,
-            item.action === 'call_tool' && item.argsPreview
-              ? btn(
-                  t('logs.replay'),
-                  () => {
-                    tryArgsCache.set(item.target, item.argsPreview);
-                    expandedTools.add(item.target);
-                    q = item.target;
-                    void switchView('tools');
-                  },
-                  'mini'
-                )
+      el(
+        'div',
+        { class: 'log-meta' },
+        pill(t(labelKey), cls),
+        el('span', { class: 'mono' }, `${item.durationMs} ms`),
+        el('span', { class: 'mono' }, formatLogTime(item.at))
+      )
+    ),
+    hasPayload
+      ? el(
+          'details',
+          {
+            class: 'log-details',
+            open: openLogDetails.has(item.id),
+            on: {
+              toggle: (e) => {
+                if (e.currentTarget.open) openLogDetails.add(item.id);
+                else openLogDetails.delete(item.id);
+              }
+            }
+          },
+          el('summary', { 'data-key': 'log-details:' + item.id }, t('logs.detailsToggle')),
+          item.argsPreview
+            ? el('div', {}, el('div', { class: 'sub' }, t('logs.argsLabel')), el('pre', { class: 'snippet' }, item.argsPreview))
+            : null,
+          item.resultPreview
+            ? el(
+                'div',
+                {},
+                el('div', { class: 'sub' }, t('logs.resultLabel')),
+                el('pre', { class: 'snippet' }, item.resultPreview)
+              )
+            : null,
+          // Replay only exact argument previews: a redacted or truncated preview would
+          // replay different arguments than the original call.
+          canReplay && item.argsLossy === false
+            ? btn(
+                t('logs.replay'),
+                () => {
+                  tryArgsCache.set(item.target, item.argsPreview);
+                  expandedTools.add(item.target);
+                  q = item.target;
+                  void switchView('tools');
+                },
+                'mini',
+                'log-replay:' + item.id
+              )
+            : canReplay
+              ? el('p', { class: 'sub log-replay-note' }, t('logs.replayUnavailable'))
               : null
-          )
-        : null
-    );
-  });
+        )
+      : null
+  );
+}
+
+const filteredLogs = () => logs.filter((item) => !logSourceFilter || item.source === logSourceFilter);
+const logCountText = (filtered) => t('logs.count', { shown: filtered.length, total: logs.length });
+
+function logListChildren(filtered) {
+  return filtered.length ? filtered.map(logRow) : [empty(t('logs.emptyTitle'), t('logs.emptyDesc'))];
+}
+
+// Re-render only the log list and its counter, keeping the settings bar, filters and
+// open payload panels intact.
+function updateLogList() {
+  const list = $('#log-list');
+  if (!list) return;
+  const filtered = filteredLogs();
+  preserveFocus(list, () => list.replaceChildren(...logListChildren(filtered)));
+  const count = $('#log-count');
+  if (count) count.textContent = logCountText(filtered);
+}
+
+// Selects may not contain the stored value (e.g. a logLimit set via the API);
+// show it as an extra option instead of a blank select.
+function ensureOption(select, value, label = String(value)) {
+  const v = String(value);
+  if (![...select.options].some((o) => o.value === v)) select.append(el('option', { value: v }, label));
+  select.value = v;
+}
+
+function logsView() {
+  const filtered = filteredLogs();
 
   const sourceSelect = el(
     'select',
     {
       'aria-label': t('logs.filterAria'),
+      'data-key': 'logs-source',
       class: 'auto-select',
       on: {
         change: (e) => {
           logSourceFilter = e.target.value;
-          render();
+          updateLogList();
         }
       }
     },
@@ -909,6 +1075,7 @@ function logsView() {
     {
       class: 'auto-select',
       'aria-label': t('logs.maxEntries'),
+      'data-key': 'setting-logLimit',
       on: { change: (e) => saveSetting(e, { logLimit: Number(e.target.value) }) }
     },
     el('option', { value: '0' }, t('logs.disabled')),
@@ -917,13 +1084,14 @@ function logsView() {
     el('option', { value: '500' }, '500'),
     el('option', { value: '1000' }, '1000')
   );
-  limitSelect.value = String(currentSettings.logLimit);
+  ensureOption(limitSelect, currentSettings.logLimit);
 
   const idleSelect = el(
     'select',
     {
       class: 'auto-select',
       'aria-label': t('logs.idleLabel'),
+      'data-key': 'setting-idleMinutes',
       on: { change: (e) => saveSetting(e, { idleMinutes: Number(e.target.value) }) }
     },
     el('option', { value: '0' }, t('logs.idleOff')),
@@ -932,13 +1100,14 @@ function logsView() {
     el('option', { value: '30' }, t('logs.idleMin', { m: 30 })),
     el('option', { value: '60' }, t('logs.idleMin', { m: 60 }))
   );
-  idleSelect.value = String(currentSettings.idleMinutes);
+  ensureOption(idleSelect, currentSettings.idleMinutes, t('logs.idleMin', { m: currentSettings.idleMinutes }));
 
   const detailsCheck = el(
     'label',
     { class: 'check' },
     el('input', {
       type: 'checkbox',
+      'data-key': 'setting-logDetails',
       checked: currentSettings.logDetails,
       on: { change: (e) => saveSetting(e, { logDetails: e.target.checked }) }
     }),
@@ -950,6 +1119,7 @@ function logsView() {
     { class: 'check' },
     el('input', {
       type: 'checkbox',
+      'data-key': 'setting-strictSchemaDrift',
       checked: currentSettings.strictSchemaDrift !== false,
       on: { change: (e) => saveSetting(e, { strictSchemaDrift: e.target.checked }) }
     }),
@@ -970,6 +1140,7 @@ function logsView() {
     { class: 'check' },
     el('input', {
       type: 'checkbox',
+      'data-key': 'logs-auto',
       checked: logAutoRefresh,
       on: {
         change: (e) => {
@@ -988,20 +1159,25 @@ function logsView() {
       t('logs.sub'),
       actions(
         autoCheck,
-        btn(t('logs.refresh'), (e) => run(e, () => loadLogs(), t('toast.logsRefreshed'))),
+        btn(t('logs.refresh'), (e) => run(e, () => loadLogs(), t('toast.logsRefreshed')), '', 'logs-refresh'),
         logs.length
-          ? btn(t('logs.clear'), (e) => run(e, () => request('logs', 'DELETE'), t('toast.logsCleared')), 'danger')
+          ? btn(
+              t('logs.clear'),
+              (e) => {
+                pendingFocusKey = 'logs-refresh';
+                run(e, () => request('logs', 'DELETE'), t('toast.logsCleared'));
+              },
+              'danger',
+              'logs-clear'
+            )
           : null
       )
     ),
     settingsBar,
     panel(
       t('logs.panel'),
-      actions(
-        sourceSelect,
-        el('span', { class: 'sub' }, t('logs.count', { shown: filtered.length, total: logs.length }))
-      ),
-      rows.length ? rows : empty(t('logs.emptyTitle'), t('logs.emptyDesc'))
+      actions(sourceSelect, el('span', { class: 'sub', id: 'log-count' }, logCountText(filtered))),
+      el('div', { id: 'log-list' }, logListChildren(filtered))
     )
   ];
 }
@@ -1040,12 +1216,18 @@ function meta() {
           ),
         t('toast.metaSaved')
       ),
-    'primary'
+    'primary',
+    'meta-save'
   );
-  const fill = btn(t('meta.reset'), () => {
-    for (const [k, v] of Object.entries(areas)) v.value = state.defaults[k];
-    toast(t('toast.metaFilled'));
-  });
+  const fill = btn(
+    t('meta.reset'),
+    () => {
+      for (const [k, v] of Object.entries(areas)) v.value = state.defaults[k];
+      toast(t('toast.metaFilled'));
+    },
+    '',
+    'meta-reset'
+  );
   const reminderPanel = panel(
     t('meta.reminderTitle'),
     pill(t('meta.fingerprint', { fp: state.fingerprint || '—' }), 'ok'),
@@ -1064,7 +1246,7 @@ function meta() {
   ];
 }
 
-function copyEndpoint(url) {
+function copyEndpoint(url, key) {
   return btn(
     t('clients.copyEndpoint'),
     async () => {
@@ -1075,7 +1257,8 @@ function copyEndpoint(url) {
         toast(t('toast.copyFailed'), true);
       }
     },
-    'mini primary'
+    'mini primary',
+    key
   );
 }
 
@@ -1085,15 +1268,16 @@ function clients() {
   const setupPanel = panel(
     t('clients.setupTitle'),
     actions(
-      copyEndpoint(remoteUrl),
+      copyEndpoint(remoteUrl, 'copy-endpoint'),
       state.mode === 'remote'
-        ? btn(
+        ? asyncBtn(
             t('clients.logout'),
             async () => {
               await request('auth/logout', 'POST');
               location.reload();
             },
-            'mini'
+            'mini',
+            'logout'
           )
         : null
     ),
@@ -1106,45 +1290,31 @@ function clients() {
         'div',
         { class: 'token-controls' },
         actions(
-          btn(
+          asyncBtn(
             t('clients.showToken'),
-            async (e) => {
-              const target = e.currentTarget;
-              target.disabled = true;
+            async () => {
+              const res = await request('token', 'POST');
+              tokenBox.replaceChildren(el('pre', { class: 'snippet' }, res.token));
               try {
-                const res = await request('token', 'POST');
-                tokenBox.replaceChildren(el('pre', { class: 'snippet' }, res.token));
-                try {
-                  await navigator.clipboard.writeText(res.token);
-                  toast(t('toast.tokenCopied'));
-                } catch {
-                  toast(t('toast.tokenShown'));
-                }
-              } catch (err) {
-                toast(err.message, true);
-              } finally {
-                target.disabled = false;
+                await navigator.clipboard.writeText(res.token);
+                toast(t('toast.tokenCopied'));
+              } catch {
+                toast(t('toast.tokenShown'));
               }
             },
-            'mini'
+            'mini',
+            'token-show'
           ),
-          btn(
+          asyncBtn(
             t('clients.rotateToken'),
-            async (e) => {
+            async () => {
               if (!confirm(t('clients.confirmRotate'))) return;
-              const target = e.currentTarget;
-              target.disabled = true;
-              try {
-                const res = await request('token/rotate', 'POST');
-                tokenBox.replaceChildren(el('pre', { class: 'snippet' }, res.token));
-                toast(t('toast.tokenRotated'));
-              } catch (err) {
-                toast(err.message, true);
-              } finally {
-                target.disabled = false;
-              }
+              const res = await request('token/rotate', 'POST');
+              tokenBox.replaceChildren(el('pre', { class: 'snippet' }, res.token));
+              toast(t('toast.tokenRotated'));
             },
-            'mini danger'
+            'mini danger',
+            'token-rotate'
           )
         ),
         tokenBox
@@ -1176,53 +1346,41 @@ function clients() {
         )
       ),
       actions(
-        copyEndpoint(endpoint),
-        btn(
+        copyEndpoint(endpoint, 'profile-copy:' + pr.id),
+        asyncBtn(
           t('profiles.copyToken'),
-          async (e) => {
-            const target = e.currentTarget;
-            target.disabled = true;
+          async () => {
+            const res = await request(`profiles/${pr.id}/token`, 'POST');
+            tokOut.replaceChildren(el('pre', { class: 'snippet' }, `${endpoint}\nAuthorization: Bearer ${res.token}`));
             try {
-              const res = await request(`profiles/${pr.id}/token`, 'POST');
-              tokOut.replaceChildren(el('pre', { class: 'snippet' }, `${endpoint}\nAuthorization: Bearer ${res.token}`));
-              try {
-                await navigator.clipboard.writeText(res.token);
-              } catch {}
-              toast(t('toast.profileTokenCopied'));
-            } catch (err) {
-              toast(err.message, true);
-            } finally {
-              target.disabled = false;
-            }
+              await navigator.clipboard.writeText(res.token);
+            } catch {}
+            toast(t('toast.profileTokenCopied'));
           },
-          'mini'
+          'mini',
+          'profile-token:' + pr.id
         ),
-        btn(
+        asyncBtn(
           t('profiles.rotate'),
-          async (e) => {
+          async () => {
             if (!confirm(t('clients.confirmRotate'))) return;
-            const target = e.currentTarget;
-            target.disabled = true;
-            try {
-              const res = await request(`profiles/${pr.id}/rotate`, 'POST');
-              tokOut.replaceChildren(el('pre', { class: 'snippet' }, res.token));
-              toast(t('toast.profileRotated'));
-            } catch (err) {
-              toast(err.message, true);
-            } finally {
-              target.disabled = false;
-            }
+            const res = await request(`profiles/${pr.id}/rotate`, 'POST');
+            tokOut.replaceChildren(el('pre', { class: 'snippet' }, res.token));
+            toast(t('toast.profileRotated'));
           },
-          'mini'
+          'mini',
+          'profile-rotate:' + pr.id
         ),
-        btn(t('profiles.edit'), (e) => openProfileEditor(pr, e.currentTarget), 'mini'),
+        btn(t('profiles.edit'), (e) => openProfileEditor(pr, e.currentTarget), 'mini', 'profile-edit:' + pr.id),
         btn(
           t('profiles.delete'),
           (e) => {
             if (!confirm(t('profiles.confirmDelete', { id: pr.id }))) return;
+            pendingFocusKey = 'profile-add';
             run(e, () => request('profiles/' + pr.id, 'DELETE'), t('toast.profileDeleted'));
           },
-          'mini danger'
+          'mini danger',
+          'profile-delete:' + pr.id
         )
       )
     );
@@ -1230,7 +1388,7 @@ function clients() {
 
   const profilesPanel = panel(
     t('profiles.title'),
-    btn(t('profiles.add'), (e) => openProfileEditor(null, e.currentTarget), 'mini primary'),
+    btn(t('profiles.add'), (e) => openProfileEditor(null, e.currentTarget), 'mini primary', 'profile-add'),
     el('div', { class: 'inside' }, el('p', {}, t('profiles.sub'))),
     profileRows.length ? profileRows : el('div', { class: 'inside' }, el('p', { class: 'sub' }, t('profiles.empty')))
   );
@@ -1252,9 +1410,22 @@ function render() {
     else b.removeAttribute('aria-current');
   }
   const views = { sources, tools, logs: logsView, meta, clients };
-  $('#content').replaceChildren(...views[view]());
-  $('#content').removeAttribute('aria-busy');
+  const content = $('#content');
+  preserveFocus(content, () => content.replaceChildren(...views[view]()));
+  content.removeAttribute('aria-busy');
   syncDiscovery();
+}
+
+// Dialogs remember the control that opened them by node and by data-key, so focus can
+// return to the logically same control even after a save re-rendered the view.
+let originKey;
+function rememberOrigin(button) {
+  originButton = button;
+  originKey = button?.dataset?.key;
+}
+function returnFocus() {
+  if (originButton?.isConnected) originButton.focus();
+  else findByKey(document, originKey)?.focus();
 }
 
 // Connection editor dialog
@@ -1290,7 +1461,7 @@ function transport() {
 
 function openEditor(s, button, isPrefill = false) {
   editing = isPrefill ? null : s;
-  originButton = button;
+  rememberOrigin(button);
   form.reset();
   f('id').readOnly = !!editing;
   for (const k of ['id', 'label', 'description', 'transport', 'command', 'cwd', 'url', 'authMode']) {
@@ -1311,6 +1482,9 @@ function openEditor(s, button, isPrefill = false) {
       (e) => {
         if (confirm(t('dialog.confirmDelete'))) {
           dialog.close();
+          // The edited row disappears, so land focus on a control that always exists.
+          pendingFocusKey = 'add-source';
+          originKey = 'add-source';
           void run(e, () => request('servers/' + editing.id, 'DELETE'), t('toast.deleted'));
         }
       },
@@ -1321,12 +1495,14 @@ function openEditor(s, button, isPrefill = false) {
   }
   transport();
   dialog.showModal();
+  // Start on the first editable field rather than the close button.
+  (editing ? f('label') : f('id')).focus();
 }
 
 $('#x').onclick = $('#cancel').onclick = () => dialog.close();
 dialog.addEventListener('close', () => {
   f('bearerToken').value = '';
-  originButton?.focus();
+  returnFocus();
 });
 f('transport').addEventListener('change', transport);
 f('authMode').addEventListener('change', transport);
@@ -1366,8 +1542,10 @@ form.addEventListener('submit', async (e) => {
     dialog.close();
     await load();
     render();
+    returnFocus();
     toast(r.permissions_reset ? t('toast.savedReset') : t('toast.saved'));
   } catch (err) {
+    if (err.handled) return;
     if (dialog.open) error.textContent = err.message;
     else toast(err.message, true);
   } finally {
@@ -1381,7 +1559,7 @@ const importJson = $('#import-json');
 const importError = $('#import-error');
 
 function openImport(button) {
-  originButton = button;
+  rememberOrigin(button);
   importForm.reset();
   importError.textContent = '';
   importDialog.showModal();
@@ -1391,7 +1569,7 @@ function openImport(button) {
 $('#import-x').onclick = $('#import-cancel').onclick = () => importDialog.close();
 importDialog.addEventListener('close', () => {
   importForm.reset();
-  originButton?.focus();
+  returnFocus();
 });
 
 importForm.addEventListener('submit', async (e) => {
@@ -1414,8 +1592,10 @@ importForm.addEventListener('submit', async (e) => {
     importDialog.close();
     await load();
     render();
+    returnFocus();
     toast(t('import.saved', { count: imported }));
   } catch (err) {
+    if (err.handled) return;
     if (importDialog.open) importError.textContent = err.message;
     else toast(err.message, true);
   } finally {
@@ -1428,7 +1608,7 @@ const templatesDialog = $('#templates-dialog');
 const templatesList = $('#templates-list');
 
 function openTemplates(button) {
-  originButton = button;
+  rememberOrigin(button);
   const existingIds = new Set((state.servers || []).map((s) => s.id));
   templatesList.replaceChildren(
     ...(state.templates || []).map((tpl) => {
@@ -1459,10 +1639,11 @@ function openTemplates(button) {
     })
   );
   templatesDialog.showModal();
+  templatesList.querySelector('button')?.focus();
 }
 
 $('#templates-x').onclick = $('#templates-close').onclick = () => templatesDialog.close();
-templatesDialog.addEventListener('close', () => originButton?.focus());
+templatesDialog.addEventListener('close', () => returnFocus());
 
 // Access Profile editor dialog
 const profileDialog = $('#profile-dialog');
@@ -1472,7 +1653,7 @@ let editingProfile = null;
 
 function openProfileEditor(pr, button) {
   editingProfile = pr;
-  originButton = button;
+  rememberOrigin(button);
   profileForm.reset();
   pf('id').readOnly = !!pr;
   pf('scope').value = pr?.scope || 'selected';
@@ -1496,6 +1677,7 @@ function openProfileEditor(pr, button) {
     )
   );
   profileDialog.showModal();
+  (pr ? pf('label') : pf('id')).focus();
 }
 
 function updateProfileScope() {
@@ -1504,7 +1686,7 @@ function updateProfileScope() {
 
 pf('scope').addEventListener('change', updateProfileScope);
 $('#profile-x').onclick = $('#profile-cancel').onclick = () => profileDialog.close();
-profileDialog.addEventListener('close', () => originButton?.focus());
+profileDialog.addEventListener('close', () => returnFocus());
 
 profileForm.addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -1529,9 +1711,12 @@ profileForm.addEventListener('submit', async (e) => {
     profileDialog.close();
     await load();
     render();
+    returnFocus();
     toast(t('toast.profileSaved'));
   } catch (err) {
-    errNode.textContent = err.message;
+    if (err.handled) return;
+    if (profileDialog.open) errNode.textContent = err.message;
+    else toast(err.message, true);
   } finally {
     submit.disabled = false;
   }
@@ -1543,14 +1728,15 @@ const restoreFile = $('#restore-file');
 const restoreError = $('#restore-error');
 
 function openRestore(button) {
-  originButton = button;
+  rememberOrigin(button);
   restoreForm.reset();
   restoreError.textContent = '';
   restoreDialog.showModal();
+  restoreFile.focus();
 }
 
 $('#restore-x').onclick = $('#restore-cancel').onclick = () => restoreDialog.close();
-restoreDialog.addEventListener('close', () => originButton?.focus());
+restoreDialog.addEventListener('close', () => returnFocus());
 
 restoreForm.addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -1571,9 +1757,12 @@ restoreForm.addEventListener('submit', async (e) => {
     restoreDialog.close();
     await load();
     render();
+    returnFocus();
     toast(t('backup.restored'));
   } catch (err) {
-    restoreError.textContent = err.message;
+    if (err.handled) return;
+    if (restoreDialog.open) restoreError.textContent = err.message;
+    else toast(err.message, true);
   } finally {
     submit.disabled = false;
   }
@@ -1601,7 +1790,8 @@ async function switchView(nextView, pushHash = true) {
     try {
       await loadLogs();
     } catch (err) {
-      toast(err.message, true);
+      failToast(err);
+      if (err.handled) return;
     }
   }
   syncLogPolling();
@@ -1635,6 +1825,10 @@ document.addEventListener('keydown', (e) => {
 
 function renderLogin() {
   needsLogin = true;
+  clearInterval(logPollTimer);
+  logPollTimer = null;
+  clearTimeout(discoveryTimer);
+  for (const open of document.querySelectorAll('dialog[open]')) open.close();
   updateInstanceChrome();
   const pwd = el('input', {
     type: 'password',
@@ -1689,7 +1883,7 @@ async function boot() {
     render();
   } catch (e) {
     if (e.status === 401 || e.authRequired) {
-      renderLogin();
+      if (!needsLogin) renderLogin();
     } else {
       $('#content').replaceChildren(
         empty(t('error.offlineTitle'), e.message, btn(t('error.retry'), () => location.reload()))

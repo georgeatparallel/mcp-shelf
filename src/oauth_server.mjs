@@ -29,6 +29,7 @@ const REFRESH_TOKEN_RE = /^shelf_rt_([0-9a-f]{32})\.([0-9a-f]{64})\.([0-9a-f]{64
 const HASH_RE = /^[0-9a-f]{64}$/;
 const GRANT_ID_RE = /^[0-9a-f]{32}$/;
 const TOOL_SCOPE = 'mcp:tools';
+const MASTER_SCOPE = '__master__';
 const GRANT_TYPES = ['authorization_code', 'refresh_token'];
 const tokenError = (oauthError, message) => Object.assign(fail(message), { oauthError });
 
@@ -132,10 +133,6 @@ export class ShelfOAuthServer {
     if (tokens.size !== this.tokens.size || refreshGrants.size !== this.refreshGrants.size) {
       this._save({ tokens, refreshGrants });
     }
-  }
-
-  revokeAll() {
-    if (this.tokens.size || this.refreshGrants.size) this._save({ tokens: new Map(), refreshGrants: new Map() });
   }
 
   _load() {
@@ -339,15 +336,26 @@ export class ShelfOAuthServer {
     // Avoid enumerating Access Profile names to unauthenticated callers in remote mode
     const canListProfiles = !this.isRemote || Boolean(this.auth?.verifySession(req));
     const profiles = canListProfiles ? this.cfg.get().profiles || [] : [];
+    // The admin must pick a scope explicitly; nothing defaults to the master scope.
     const profileOptions = [
-      '<option value="">All enabled connections (Master scope)</option>',
+      '<option value="" disabled selected>Choose an access scope…</option>',
       ...profiles.map(
         (p) => `<option value="${esc(p.id)}">${esc(p.label)} (${esc(p.id)})</option>`
-      )
+      ),
+      `<option value="${MASTER_SCOPE}">All enabled connections (master scope)</option>`
     ].join('');
     const scopeControl = requestedProfileId
       ? `<p class="sub">Access is limited to the <strong>${esc(requestedProfileId)}</strong> profile selected by the MCP endpoint.</p>`
-      : `<label>Access Scope<select name="profile_id">${profileOptions}</select></label>`;
+      : `<label>Access Scope<select name="profile_id" required>${profileOptions}</select></label>` +
+        (canListProfiles ? '' : '<p class="sub">Sign in to the MCP Shelf admin console in this browser to choose a narrower access profile.</p>');
+    const redirect = new URL(redirectUri);
+    const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(redirect.hostname);
+    const redirectLabel = redirect.protocol === 'https:' || redirect.protocol === 'http:' ? redirect.origin : redirect.protocol + '//' + redirect.host;
+    const redirectNotice =
+      `<p class="sub">After approval, the authorization code is sent to <strong class="mono">${esc(redirectLabel)}</strong>.</p>` +
+      (loopback
+        ? ''
+        : '<p class="err" role="note">This client sends the code to a non-local address. Approve only if you started this sign-in from that application.</p>');
 
     return `<!doctype html>
 <html lang="en">
@@ -362,7 +370,8 @@ export class ShelfOAuthServer {
     <form class="login-card" method="POST" action="/oauth/authorize">
       <div class="kicker">MCP OAUTH 2.1</div>
       <h2>Authorize ${esc(client.client_name)}</h2>
-      <p class="sub">Grant this client access to your MCP Shelf gateway via OAuth 2.1 + PKCE.</p>
+      <p class="sub">A client that calls itself “${esc(client.client_name)}” requests access to your MCP Shelf gateway via OAuth 2.1 + PKCE. Client names are self-declared.</p>
+      ${redirectNotice}
       <input type="hidden" name="nonce" value="${esc(nonce)}">
       ${scopeControl}
       ${
@@ -397,19 +406,22 @@ export class ShelfOAuthServer {
       return { redirect: redirect.href };
     }
 
+    const knownProfile = (id) => (this.cfg.get().profiles || []).some((p) => p.id === id);
+    if (!flow.requestedProfileId && typeof body.profile_id === 'string' && body.profile_id !== MASTER_SCOPE &&
+      !knownProfile(body.profile_id)) {
+      // Keep the form alive so the admin can pick a valid scope.
+      return { retry: true, flow, error: 'Choose an access scope.' };
+    }
+
     if (this.isRemote) {
-      if (!this.auth.checkRateLimit(req)) {
-        throw fail('Too many failed attempts. Try again later.', 429);
-      }
-      if (!(await this.auth.verifyPassword(body.password))) {
-        this.auth.recordFail(req);
-        return { invalidPassword: true, flow };
-      }
-      this.auth.clearFail(req);
+      const outcome = await this.auth.tryPassword(req, body.password);
+      if (outcome === 'limited') throw fail('Too many failed attempts. Try again later.', 429);
+      if (outcome !== 'ok') return { retry: true, flow };
     }
 
     this.forms.delete(nonce);
     const profiles = this.cfg.get().profiles || [];
+    // Missing profile_id keeps the API-compatible master scope; the HTML form always sends a choice.
     const selectedProfileId =
       typeof body.profile_id === 'string' &&
       profiles.some((p) => p.id === body.profile_id)
@@ -452,7 +464,8 @@ export class ShelfOAuthServer {
     const refreshToken = `shelf_rt_${grantId}.${secret}.${this._refreshProof(grantId, secret)}`;
     const refreshGrants = new Map(this.refreshGrants);
     refreshGrants.set(grantId, { ...grant, refreshHash: hashToken(refreshToken) });
-    const tokens = new Map([...this.tokens].filter(([, entry]) => entry.exp > now));
+    // A new token pair supersedes earlier access tokens of the same grant.
+    const tokens = new Map([...this.tokens].filter(([, entry]) => entry.exp > now && entry.grantId !== grantId));
     if (tokens.size >= MAX_TOKENS) tokens.delete(tokens.keys().next().value);
     const accessToken = token();
     const exp = Math.min(now + this.accessTtlMs, grant.exp);

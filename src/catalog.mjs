@@ -187,30 +187,77 @@ const BACKOFF_STEPS_MS = [30_000, 60_000, 120_000, 300_000];
 const STARTUP_RETRY_DELAYS_MS = [5_000, 15_000, 30_000];
 const hasCachedCatalog = (r) => r?.status === 'ready' || r?.status === 'stale';
 
-function redactValue(val, depth = 0) {
-  if (depth > 5) return '[…]';
+function redactValue(val, ctx, depth = 0) {
+  if (depth > 5) {
+    ctx.lossy = true;
+    return '[…]';
+  }
   if (val === null || val === undefined) return val;
-  if (typeof val === 'string') return val.length > 500 ? val.slice(0, 500) + '…' : val;
-  if (Array.isArray(val)) return val.slice(0, 20).map((x) => redactValue(x, depth + 1));
+  if (typeof val === 'string') {
+    if (val.length <= 500) return val;
+    ctx.lossy = true;
+    return val.slice(0, 500) + '…';
+  }
+  if (Array.isArray(val)) {
+    if (val.length > 20) ctx.lossy = true;
+    return val.slice(0, 20).map((x) => redactValue(x, ctx, depth + 1));
+  }
   if (typeof val === 'object') {
     const out = {};
-    for (const [k, v] of Object.entries(val).slice(0, 40)) {
-      out[k] = SENSITIVE_KEY.test(k) ? '[REDACTED]' : redactValue(v, depth + 1);
+    const entries = Object.entries(val);
+    if (entries.length > 40) ctx.lossy = true;
+    for (const [k, v] of entries.slice(0, 40)) {
+      if (SENSITIVE_KEY.test(k)) {
+        ctx.lossy = true;
+        out[k] = '[REDACTED]';
+      } else {
+        out[k] = redactValue(v, ctx, depth + 1);
+      }
     }
     return out;
   }
   return val;
 }
 
+/** Returns a redacted preview and whether it differs from the original value. */
 function previewJson(val, maxChars = 4000) {
+  const ctx = { lossy: false };
   try {
-    const str = JSON.stringify(redactValue(val), null, 2);
-    if (!str) return '';
-    return str.length > maxChars ? str.slice(0, maxChars) + '\n… [truncated]' : str;
+    const str = JSON.stringify(redactValue(val, ctx), null, 2);
+    if (!str) return { text: '', lossy: true };
+    if (str.length > maxChars) return { text: str.slice(0, maxChars) + '\n… [truncated]', lossy: true };
+    return { text: str, lossy: ctx.lossy };
   } catch {
-    return '[unserializable]';
+    return { text: '[unserializable]', lossy: true };
   }
 }
+
+const canonical = (v) =>
+  Array.isArray(v)
+    ? v.map(canonical)
+    : rec(v)
+      ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canonical(v[k])]))
+      : v;
+const shortHash = (str) => createHash('sha256').update(str).digest('hex').slice(0, 12);
+
+/**
+ * Fingerprint everything an agent relies on: arguments, results, model-facing text and hints.
+ * Keys are sorted so upstream serialization order does not count as drift.
+ */
+export const definitionHash = (t) =>
+  shortHash(
+    JSON.stringify(
+      canonical({
+        inputSchema: t.inputSchema,
+        outputSchema: rec(t.outputSchema) ? t.outputSchema : null,
+        title: typeof t.title === 'string' ? t.title : '',
+        description: typeof t.description === 'string' ? t.description : '',
+        annotations: rec(t.annotations) ? t.annotations : null
+      })
+    )
+  );
+// Locks written before 0.8.17 covered only the serialized inputSchema.
+const legacySchemaHash = (inputSchema) => shortHash(JSON.stringify(inputSchema));
 
 export class Catalog {
   constructor(cfg, oauthStore = null) {
@@ -253,7 +300,7 @@ export class Catalog {
     for (const s of this.cfg.get().servers) {
       if (s.transport !== 'stdio') continue;
       const r = this.states.get(s.id);
-      if (r && r.client && !r.pending && (r.lastUsed || r.at || 0) < cutoff) {
+      if (r && r.client && !r.pending && !r.inflight && (r.lastUsed || r.at || 0) < cutoff) {
         const c = r.client;
         r.client = null;
         r.hibernated = true;
@@ -535,7 +582,7 @@ export class Catalog {
         if (s.transport === 'sse') await connectSse(c, transport, opts);
         else await c.connect(transport, opts);
       }
-      error = '未能完整读取上游工具目录。';
+      error = 'Could not read the complete upstream tool catalog.';
       const c = r.client;
       const tools = [];
       const seen = new Set();
@@ -552,14 +599,15 @@ export class Catalog {
             jsz(t.inputSchema) > 48_000 ||
             tools.length >= 500
           ) {
-            throw new Error('上游返回的工具定义超出限制或格式不合法');
+            throw new Error('Upstream returned an invalid or oversized tool definition');
           }
           seen.add(t.name);
           const dialect = String(t.inputSchema.$schema || '');
           const schema = { ...t.inputSchema };
           const engine = engines[dialect.includes('2020-12') ? 2 : dialect.includes('2019-09') ? 1 : 0];
-          const schemaHash = createHash('sha256').update(JSON.stringify(schema)).digest('hex').slice(0, 12);
+          const schemaHash = definitionHash(t);
           tools.push({
+            legacyHash: legacySchemaHash(t.inputSchema),
             name: t.name,
             title: text(t.title, 120) || undefined,
             icons: sanitizeIcons(t.icons),
@@ -574,10 +622,11 @@ export class Catalog {
         }
         cursor = pageData.nextCursor;
         if (!cursor) break;
-        if (cursors.has(cursor) || i === 19) throw new Error('工具分页游标重复或超过 20 页上限');
+        if (cursors.has(cursor) || i === 19) throw new Error('Upstream tool pagination repeated a cursor or exceeded 20 pages');
         cursors.add(cursor);
       }
       if (r.invalid) throw new Error();
+      this.upgradeLegacyLocks(s.id, tools);
       r.tools = tools;
       r.error = null;
       r.status = 'ready';
@@ -600,6 +649,24 @@ export class Catalog {
       r.at = Date.now();
     }
     return r;
+  }
+
+  /** Re-key pre-0.8.17 approvals whose inputSchema is unchanged to the full definition hash. */
+  upgradeLegacyLocks(id, tools) {
+    const c = this.cfg.get();
+    const current = c.servers.find((x) => x.id === id);
+    if (!current?.approvedHashes) return;
+    const hashes = Object.assign(Object.create(null), current.approvedHashes);
+    let changed = false;
+    for (const t of tools) {
+      const locked = hashes[t.name];
+      if (locked && locked !== t.schemaHash && locked === t.legacyHash) {
+        hashes[t.name] = t.schemaHash;
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    this.cfg.save({ ...c, servers: c.servers.map((x) => (x.id === id ? { ...x, approvedHashes: hashes } : x)) });
   }
 
   view(s, t, detail = false) {
@@ -848,7 +915,8 @@ export class Catalog {
       return answer('Gateway capacity reached.', true);
     }
     const withDetails = () => !hasPrivateCredentials(s) && this.cfg.get().settings?.logDetails === true;
-    const argsPreview = withDetails() ? previewJson(a) : undefined;
+    const args = withDetails() ? previewJson(a) : null;
+    const argsFields = args ? { argsPreview: args.text, argsLossy: args.lossy } : {};
     this.calls++;
     try {
       const r = await this.refresh(s, false, true);
@@ -868,7 +936,7 @@ export class Catalog {
           status: 'blocked',
           durationMs: Date.now() - start,
           detail: r.error || 'Upstream unavailable or approval changed',
-          ...(argsPreview ? { argsPreview } : {})
+          ...argsFields
         });
         return blocked();
       }
@@ -881,7 +949,7 @@ export class Catalog {
           status: 'blocked',
           durationMs: Date.now() - start,
           detail: 'Tool not found in upstream catalog',
-          ...(argsPreview ? { argsPreview } : {})
+          ...argsFields
         });
         return blocked();
       }
@@ -892,11 +960,11 @@ export class Catalog {
           target: tool_id,
           status: 'blocked',
           durationMs: Date.now() - start,
-          detail: 'Schema drift detected; re-approve in workbench',
-          ...(argsPreview ? { argsPreview } : {})
+          detail: 'Tool definition changed; re-approve in workbench',
+          ...argsFields
         });
         return answer(
-          `Tool "${tool_id}" was blocked because its upstream inputSchema changed since approval. Re-approve it in MCP Shelf Tool Catalog.`,
+          `Tool "${tool_id}" was blocked because its upstream definition (schema, description, or annotations) changed since approval. Re-approve it in MCP Shelf Tool Catalog.`,
           true
         );
       }
@@ -913,7 +981,7 @@ export class Catalog {
             status: 'invalid',
             durationMs: Date.now() - start,
             detail: cleanMsg(reason, 140),
-            ...(argsPreview ? { argsPreview } : {})
+            ...argsFields
           });
           return answer(reason, true);
         }
@@ -928,8 +996,14 @@ export class Catalog {
         });
         return answer('Could not validate upstream input schema. Call was not forwarded.', true);
       }
-      const result = await r.client.callTool({ name: n, arguments: a }, undefined, { signal, timeout: timeoutMs });
-      r.lastUsed = Date.now();
+      let result;
+      r.inflight = (r.inflight || 0) + 1;
+      try {
+        result = await r.client.callTool({ name: n, arguments: a }, undefined, { signal, timeout: timeoutMs });
+      } finally {
+        r.inflight--;
+        r.lastUsed = Date.now();
+      }
       if (jsz(result) > 512_000) {
         this.record({
           source,
@@ -938,7 +1012,7 @@ export class Catalog {
           status: 'error',
           durationMs: Date.now() - start,
           detail: 'Output exceeded 512 KB limit',
-          ...(argsPreview ? { argsPreview } : {})
+          ...argsFields
         });
         return answer('Output exceeded 512 KB. Upstream was called; verify state before retrying.', true);
       }
@@ -949,8 +1023,8 @@ export class Catalog {
         status: result.isError ? 'upstream_error' : 'ok',
         durationMs: Date.now() - start,
         detail: result.isError ? 'Upstream returned isError' : 'OK',
-        ...(argsPreview ? { argsPreview } : {}),
-        ...(withDetails() ? { resultPreview: previewJson(result.structuredContent ?? result.content ?? result) } : {})
+        ...argsFields,
+        ...(withDetails() ? { resultPreview: previewJson(result.structuredContent ?? result.content ?? result).text } : {})
       });
       return result;
     } catch (err) {
@@ -962,7 +1036,7 @@ export class Catalog {
         status: 'error',
         durationMs: Date.now() - start,
         detail: reason || 'Upstream call failed or timed out',
-        ...(argsPreview ? { argsPreview } : {})
+        ...argsFields
       });
       const suffix = reason ? ` (${reason})` : '';
       return answer(

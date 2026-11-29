@@ -130,6 +130,20 @@ test('MCP Shelf built-in OAuth 2.1 + PKCE S256 server (discovery, DCR, password 
   const formHtml = await (await fetch(authUrl)).text();
   const nonce = /name="nonce"\s+value="([^"]+)"/.exec(formHtml)?.[1];
   assert.ok(nonce, 'authorize form includes CSRF nonce');
+  // Consent shows where the code goes, labels the client name as self-declared, and has no default scope.
+  assert.match(formHtml, /sent to <strong class="mono">http:\/\/127\.0\.0\.1:19999<\/strong>/);
+  assert.match(formHtml, /self-declared/);
+  assert.doesNotMatch(formHtml, /non-local address/);
+  assert.match(formHtml, /<select name="profile_id" required><option value="" disabled selected>/);
+  assert.match(formHtml, /value="__master__"/);
+  assert.match(formHtml, /Sign in to the MCP Shelf admin console/);
+  const unknownScope = await fetch(asm.authorization_endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ nonce, decision: 'approve', password: 'super-strong-admin-pass-123', profile_id: 'missing' })
+  });
+  assert.equal(unknownScope.status, 400);
+  assert.match(await unknownScope.text(), /Choose an access scope/);
 
   for (const origin of ['null', 'https://other-client.example']) {
     const foreignSubmit = await fetch(asm.authorization_endpoint, {
@@ -298,6 +312,8 @@ test('MCP Shelf built-in OAuth 2.1 + PKCE S256 server (discovery, DCR, password 
   assert.notEqual(rotated.access_token, tokData.access_token);
   assert.notEqual(rotated.refresh_token, tokData.refresh_token);
   assert.equal((await bearerGet('/mcp/only-demo', rotated.access_token)).status, 200);
+  // A refreshed pair supersedes the grant's earlier access token.
+  assert.equal((await bearerGet('/mcp/only-demo', tokData.access_token)).status, 401);
   assert.equal((await bearerGet('/mcp/other', rotated.access_token)).status, 401);
 
   // 8. Rotating profile token revokes profile-scoped OAuth access tokens, and logout revokes session cookie

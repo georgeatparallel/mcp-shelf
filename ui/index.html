@@ -19,7 +19,7 @@
         </div>
       </header>
       <div class="overline" data-i18n="nav.workspace">Workspace</div>
-      <nav aria-label="Workspace navigation">
+      <nav data-i18n-aria="nav.aria" aria-label="Workspace navigation">
         <button data-view="sources">
           <svg class="nav-ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
             <rect x="2" y="2.5" width="12" height="4" rx="1.2"/>
@@ -60,14 +60,14 @@
         </button>
       </nav>
       <footer>
-        <i class="live"></i> <span id="mode-label"></span> <small>v0.8.16</small>
+        <i class="live"></i> <span id="mode-label"></span> <small id="app-version"></small>
       </footer>
     </aside>
     <main>
       <div class="top">
         <div class="crumbs"><span class="crumb-root" data-i18n="top.workspace">Workbench</span> <span>/</span> <b id="crumb">Connections</b></div>
         <div class="top-right">
-          <select id="lang-select" class="lang-select" aria-label="Language"></select>
+          <select id="lang-select" class="lang-select" data-i18n-aria="top.language" aria-label="Language"></select>
           <div class="tag" hidden><i class="live"></i> <span id="instance-tag"></span></div>
         </div>
       </div>

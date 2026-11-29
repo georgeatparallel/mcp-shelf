@@ -902,6 +902,11 @@ code {
   color: var(--accent);
 }
 
+.log-replay-note {
+  margin: 6px 0 0;
+  font-size: 12px;
+}
+
 .settings-bar {
   display: flex;
   flex-wrap: wrap;

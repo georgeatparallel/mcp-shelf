@@ -2,6 +2,29 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.8.17] - 2026-11-29
+
+### Security
+
+- Sign admin sessions with a dedicated random key stored in `oauth/_session.json`. Earlier releases derived the key from the gateway MCP token, so anyone holding that token could forge an admin session. Upgrading signs every browser out once. Rotating the MCP token no longer signs admins out. Changing the admin password does.
+- Persist sign-outs across restarts and record only authentic sessions.
+- Enforce the sign-in failure budget under concurrent requests and cap concurrent password hashing. The same budget applies to the OAuth consent form.
+- Extend the approval lock from the input schema to the full tool definition: output schema, title, description, and annotations. Key order no longer counts as a change. Existing approvals are upgraded in place the first time each catalog loads, as long as the input schema still matches.
+- Show the redirect address on the OAuth consent page, warn about non-local addresses, and require an explicit access scope instead of defaulting to all connections.
+- Make a refreshed OAuth token pair replace the grant's earlier access token.
+- Remove the unused `/mcp-events` stream. `GET /mcp` and `GET /mcp/<profile>` deliver `notifications/tools/list_changed`.
+- Load workbench tool icons only from inline `data:` images and tighten the image Content Security Policy.
+- Warn at startup when remote requests arrive through a proxy without `MCP_SHELF_TRUST_PROXY`. The bundled `docker-compose.yml` now sets it.
+
+### Fixes
+
+- Keep idle hibernation from stopping a `stdio` process while it is still serving a tool call.
+- Flag redacted or truncated call arguments in the activity log and offer Replay only for complete arguments.
+- Return server messages in English.
+- Accept `[::1]` as a local host.
+- Workbench: keep unsaved description edits, focus, and open log entries across refreshes. Show the sign-in form when a session expires. Handle non-JSON error responses. Translate the remaining labels.
+- Read the version from `package.json` in one place.
+
 ## [0.8.16] - 2026-11-29
 
 - Keep the last successful tool catalog and schemas visible while an upstream refresh is in progress or has failed.

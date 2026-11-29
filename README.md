@@ -107,8 +107,10 @@ See [deploy/Caddyfile.example](deploy/Caddyfile.example) for a 5-line automatic 
 
 **Remote Mode Security:**
 - Refuses to start unless `MCP_SHELF_ADMIN_PASSWORD` is at least 12 characters.
-- Admin workbench protected by `scrypt` password verification, per-IP brute-force rate limiting (10 attempts / 15 min), and HMAC-SHA256 signed `HttpOnly; SameSite=Strict; Secure` session cookies.
+- Admin workbench protected by `scrypt` password verification, per-IP brute-force rate limiting (10 attempts / 15 min, enforced under concurrent requests), and HMAC-SHA256 signed `HttpOnly; SameSite=Strict; Secure` session cookies. The session signing key is a separate random secret in the data directory, unrelated to any MCP token. Changing the admin password signs out every browser, and sign-outs persist across restarts.
 - `/mcp` endpoint uses an independent 64-hex-char `Authorization: Bearer <TOKEN>` that can be revealed, copied, or rotated anytime from **Connect Agents**.
+- The OAuth consent page shows where the authorization code will be sent, warns about non-local redirect addresses, and requires an explicit access scope.
+- Behind a reverse proxy, set `MCP_SHELF_TRUST_PROXY=true` (the bundled `docker-compose.yml` does) so rate limits apply per client and HTTPS is detected. Only enable it when the port is reachable exclusively through the proxy.
 
 ## Backup and restore
 
@@ -133,6 +135,8 @@ The web workbench ships with built-in, zero-dependency i18n (**English** default
 - Shelf stores local configuration at `~/.config/mcp-shelf/config.json` (mode `0600`). Environment credentials are referenced by name through `envKeys` and `bearerEnv`. Private endpoint URLs and pasted Bearer tokens are encrypted. Shelf stores OAuth tokens separately from configuration backups.
 - Local mode binds strictly to `127.0.0.1` with `Host`, `Origin`, `Sec-Fetch-Site`, and CSRF checks.
 - Newly discovered tools are blocked by default. Changing an upstream command, URL, or credential setting automatically resets approvals.
+- Approving a tool locks a fingerprint of its full definition: input and output schemas, title, description, and annotations. With strict drift protection on, any later change blocks the tool until you re-approve it.
+- Encryption at rest protects `config.json` and downloaded backups. The encryption key, upstream OAuth tokens, and session state live in the `oauth/` folder of the data directory with mode `0600`. Anyone who can read that folder as the Shelf user can use these credentials.
 - Request body limit 1 MiB, upstream output limit 512 KB, discovery timeout 12s, tool call timeout 30s, no automatic write retries.
 
 ## Testing
