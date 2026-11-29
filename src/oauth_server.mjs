@@ -40,6 +40,11 @@ function resourceFor(value, origin) {
   throw tokenError('invalid_target', 'Unrecognized MCP resource.');
 }
 
+function profileIdForResource(resource, origin) {
+  const prefix = origin + '/mcp/';
+  return resource?.startsWith(prefix) ? resource.slice(prefix.length) : null;
+}
+
 function esc(s) {
   return String(s || '')
     .replaceAll('&', '&amp;')
@@ -288,13 +293,14 @@ export class ShelfOAuthServer {
     return client;
   }
 
-  renderAuthorizePage(req, urlObj, errorMessage = '') {
+  renderAuthorizePage(req, urlObj, origin, errorMessage = '') {
     const q = urlObj.searchParams;
     const clientId = q.get('client_id') || '';
     const redirectUri = q.get('redirect_uri') || '';
     const responseType = q.get('response_type') || '';
     const state = q.get('state') || '';
-    const resource = q.get('resource');
+    const resource = resourceFor(q.get('resource'), origin);
+    const requestedProfileId = profileIdForResource(resource, origin);
     const codeChallenge = q.get('code_challenge') || '';
     const codeChallengeMethod = q.get('code_challenge_method') || 'S256';
 
@@ -325,6 +331,7 @@ export class ShelfOAuthServer {
       redirectUri,
       state,
       resource,
+      requestedProfileId,
       codeChallenge,
       at: now
     });
@@ -338,6 +345,9 @@ export class ShelfOAuthServer {
         (p) => `<option value="${esc(p.id)}">${esc(p.label)} (${esc(p.id)})</option>`
       )
     ].join('');
+    const scopeControl = requestedProfileId
+      ? `<p class="sub">Access is limited to the <strong>${esc(requestedProfileId)}</strong> profile selected by the MCP endpoint.</p>`
+      : `<label>Access Scope<select name="profile_id">${profileOptions}</select></label>`;
 
     return `<!doctype html>
 <html lang="en">
@@ -354,9 +364,7 @@ export class ShelfOAuthServer {
       <h2>Authorize ${esc(client.client_name)}</h2>
       <p class="sub">Grant this client access to your MCP Shelf gateway via OAuth 2.1 + PKCE.</p>
       <input type="hidden" name="nonce" value="${esc(nonce)}">
-      <label>Access Scope
-        <select name="profile_id">${profileOptions}</select>
-      </label>
+      ${scopeControl}
       ${
         this.isRemote
           ? '<label>Admin Password<input type="password" name="password" required autocomplete="current-password" placeholder="Enter MCP_SHELF_ADMIN_PASSWORD"></label>'
@@ -401,11 +409,16 @@ export class ShelfOAuthServer {
     }
 
     this.forms.delete(nonce);
-    const profileId =
+    const profiles = this.cfg.get().profiles || [];
+    const selectedProfileId =
       typeof body.profile_id === 'string' &&
-      (this.cfg.get().profiles || []).some((p) => p.id === body.profile_id)
+      profiles.some((p) => p.id === body.profile_id)
         ? body.profile_id
         : null;
+    const profileId = flow.requestedProfileId ?? selectedProfileId;
+    if (flow.requestedProfileId && !profiles.some((p) => p.id === profileId)) {
+      throw tokenError('invalid_target', 'The requested access profile no longer exists.');
+    }
 
     const nowMs = Date.now();
     for (const [k, v] of this.codes) {
@@ -467,6 +480,10 @@ export class ShelfOAuthServer {
       !same(proof, this._refreshProof(grantId, secret))) {
       throw tokenError('invalid_grant', 'Invalid or expired refresh token.');
     }
+    const requestedProfileId = profileIdForResource(grant.resource, origin);
+    if (requestedProfileId && grant.profileId !== requestedProfileId) {
+      throw tokenError('invalid_grant', 'Resource does not match the approved access profile. Authorize this client again.');
+    }
     if (!same(hashToken(raw), grant.refreshHash)) {
       // Only an authentic, previously issued token with the same client can revoke the family.
       const refreshGrants = new Map(this.refreshGrants);
@@ -509,10 +526,16 @@ export class ShelfOAuthServer {
       throw tokenError('invalid_grant', 'Invalid PKCE code_verifier.');
     }
 
-    const resource = resourceFor(recCode.resource, origin);
+    const authorizedResource = resourceFor(recCode.resource, origin);
     const tokenResource = resourceFor(body.resource, origin);
-    if (resource && tokenResource && resource !== tokenResource) {
+    if (authorizedResource && tokenResource && authorizedResource !== tokenResource) {
       throw tokenError('invalid_target', 'Resource does not match the authorization request.');
+    }
+    const resource = authorizedResource || tokenResource;
+    const requestedProfileId = profileIdForResource(resource, origin);
+    if (requestedProfileId && (requestedProfileId !== recCode.profileId ||
+      !(this.cfg.get().profiles || []).some((profile) => profile.id === requestedProfileId))) {
+      throw tokenError('invalid_target', 'Resource does not match the approved access profile.');
     }
     if ([...this.refreshGrants.values()].filter((grant) => grant.exp > now).length >= MAX_REFRESH_GRANTS) {
       throw fail('Maximum active OAuth grants reached.', 429);
@@ -520,7 +543,7 @@ export class ShelfOAuthServer {
     return this._issueTokens(token().slice(0, 32), {
       clientId,
       profileId: recCode.profileId,
-      resource: resource || tokenResource,
+      resource,
       exp: now + REFRESH_TTL_MS
     }, now);
   }

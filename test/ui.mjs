@@ -6,6 +6,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { chromium } from 'playwright-core';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { launch, httpClient } from '../src/main.mjs';
+import { profile as parseProfile } from '../src/config.mjs';
 
 function detectBrowser() {
   if (process.env.CHROMIUM_PATH) return process.env.CHROMIUM_PATH;
@@ -230,6 +231,10 @@ try {
 
   const adminPassword = 'browser-test-password';
   oauthApp = await launch({ dir: path.join(dir, 'remote'), port: 0, mode: 'remote', host: '127.0.0.1', adminPassword });
+  oauthApp.config.save({
+    ...oauthApp.config.get(),
+    profiles: [parseProfile({ id: 'browser-scope', scope: 'selected', servers: [] })]
+  });
   await p.goto(oauthApp.url);
   await p.getByRole('heading', { name: 'Sign in to MCP Shelf', exact: true }).waitFor();
   assert.equal(await p.title(), 'MCP Shelf · Tool Workbench');
@@ -253,13 +258,15 @@ try {
   const { client_id: clientId } = await registration.json();
   const verifier = randomBytes(32).toString('base64url');
   const authorize = new URL(oauthApp.url + '/oauth/authorize');
+  const profileResource = oauthApp.url + '/mcp/browser-scope';
   authorize.search = new URLSearchParams({
     client_id: clientId,
     redirect_uri: callback,
     response_type: 'code',
     code_challenge: createHash('sha256').update(verifier).digest('base64url'),
     code_challenge_method: 'S256',
-    state: 'browser-oauth-state'
+    state: 'browser-oauth-state',
+    resource: profileResource
   });
   await p.goto(authorize.href);
   const submit = async (password) => {
@@ -273,6 +280,7 @@ try {
   const retry = await submit('wrong-password');
   assert.equal(retry.status(), 401, `OAuth browser form sent Origin: ${await retry.request().headerValue('origin')}`);
   await p.getByRole('alert').getByText('Invalid admin password.').waitFor();
+  await p.getByText('browser-scope', { exact: true }).waitFor();
   const [approved, redirected] = await Promise.all([
     submit(adminPassword),
     p.waitForResponse((r) => r.url().startsWith(callback + '?'))
@@ -290,10 +298,23 @@ try {
       code: result.searchParams.get('code'),
       client_id: clientId,
       redirect_uri: callback,
-      code_verifier: verifier
+      code_verifier: verifier,
+      resource: profileResource
     })
   });
   assert.equal(exchange.status, 200);
+  const { access_token: accessToken } = await exchange.json();
+  const toolList = await fetch(profileResource, {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer ' + accessToken,
+      Accept: 'application/json, text/event-stream',
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
+  });
+  assert.equal(toolList.status, 200);
+  assert.ok((await toolList.json()).result.tools.some(tool => tool.name === 'search_tool'));
 
   assert.deepEqual(errors, []);
   console.log(

@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.8.14] - 2026-11-29
+
+- Bind OAuth consent on a profile endpoint to the profile in its resource URL. Grants created with a mismatched profile now require reauthorization.
+- Distinguish missing bearer credentials from invalid tokens in HTTP 401 responses.
+
 ## [0.8.13] - 2026-11-29
 
 - Retry failed startup reads of approved connections up to three times in the background, waiting 5, 15, and 30 seconds between attempts.

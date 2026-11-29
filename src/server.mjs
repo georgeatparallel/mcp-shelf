@@ -513,7 +513,7 @@ export async function launch({
         return json(201, await oauthServer.handleRegister(req));
       }
       if (method === 'GET' && route === '/oauth/authorize') {
-        const html = oauthServer.renderAuthorizePage(req, new URL(req.url, 'http://' + h));
+        const html = oauthServer.renderAuthorizePage(req, new URL(req.url, 'http://' + h), reqOrigin);
         // A native form POST needs a same-origin policy to send a non-null Origin.
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Referrer-Policy': 'same-origin' });
         return res.end(html);
@@ -529,7 +529,7 @@ export async function launch({
           retryUrl.searchParams.set('code_challenge_method', 'S256');
           if (result.flow.state) retryUrl.searchParams.set('state', result.flow.state);
           if (result.flow.resource) retryUrl.searchParams.set('resource', result.flow.resource);
-          const html = oauthServer.renderAuthorizePage(req, retryUrl, 'Invalid admin password.');
+          const html = oauthServer.renderAuthorizePage(req, retryUrl, reqOrigin, 'Invalid admin password.');
           res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8', 'Referrer-Policy': 'same-origin' });
           return res.end(html);
         }
@@ -561,12 +561,13 @@ export async function launch({
         const authenticate = () => resolveAccess(req.headers.authorization, expectedProfileId, reqOrigin + route);
         const access = authenticate();
         if (!access) {
-          const invalidToken = req.headers.authorization?.startsWith('Bearer ') ? 'error="invalid_token", ' : '';
+          const hasBearerToken = req.headers.authorization?.startsWith('Bearer ');
+          const invalidToken = hasBearerToken ? 'error="invalid_token", ' : '';
           res.setHeader(
             'WWW-Authenticate',
             `Bearer ${invalidToken}resource_metadata="${reqOrigin}/.well-known/oauth-protected-resource${route}"`
           );
-          return json(401, { error: 'Bearer token required.' });
+          return json(401, { error: hasBearerToken ? 'Invalid bearer token.' : 'Bearer token required.' });
         }
         if (method === 'GET') {
           const accept = String(req.headers.accept || '').toLowerCase();

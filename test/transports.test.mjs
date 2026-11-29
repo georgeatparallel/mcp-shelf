@@ -4,8 +4,31 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
+import { Readable } from 'node:stream';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { launch, httpClient, demoSource } from '../src/main.mjs';
+import { ShelfOAuthServer } from '../src/oauth_server.mjs';
+
+test('refreshing a legacy grant with the wrong access profile requires reauthorization', async () => {
+  const origin = 'https://mcp.example.com';
+  const clientId = 'test-legacy-client';
+  const oauth = new ShelfOAuthServer({
+    cfg: { get: () => ({ profiles: [{ id: 'muse' }] }) },
+    accessTtlSeconds: 3600
+  });
+  oauth.clients.set(clientId, { client_id: clientId });
+  const now = Date.now();
+  const resource = origin + '/mcp/muse';
+  const legacyTokens = oauth._issueTokens(randomBytes(16).toString('hex'), {
+    clientId, resource, profileId: null, exp: now + 3600_000
+  }, now);
+  const form = new URLSearchParams({
+    grant_type: 'refresh_token', client_id: clientId, resource, refresh_token: legacyTokens.refresh_token
+  });
+  const request = Readable.from([Buffer.from(form.toString())]);
+  request.headers = { 'content-type': 'application/x-www-form-urlencoded' };
+  await assert.rejects(oauth.handleToken(request, origin), { oauthError: 'invalid_grant' });
+});
 
 test('MCP Shelf built-in OAuth 2.1 + PKCE S256 server (discovery, DCR, password check, PKCE verify, scoped token)', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shelf-oauth-srv-'));
@@ -41,6 +64,7 @@ test('MCP Shelf built-in OAuth 2.1 + PKCE S256 server (discovery, DCR, password 
   const unauth = await fetch(app.url + '/mcp', { method: 'POST' });
   assert.equal(unauth.status, 401);
   assert.match(unauth.headers.get('www-authenticate') || '', /resource_metadata="[^"]+\/\.well-known\/oauth-protected-resource\/mcp"/);
+  assert.equal((await unauth.json()).error, 'Bearer token required.');
 
   // 2. Discover Protected Resource Metadata & Authorization Server Metadata
   const prm = await (await fetch(app.url + '/.well-known/oauth-protected-resource/mcp')).json();
@@ -288,12 +312,15 @@ test('MCP Shelf built-in OAuth 2.1 + PKCE S256 server (discovery, DCR, password 
   const otherGrantUrl = new URL(authUrl.pathname + authUrl.search, restarted.url);
   const profileResource = restarted.url + '/mcp/only-demo';
   otherGrantUrl.searchParams.set('resource', profileResource);
-  const anotherForm = await (await fetch(otherGrantUrl, { headers: { Cookie: reCookie } })).text();
+  // The requested profile is locked by the resource, even before admin login.
+  const anotherForm = await (await fetch(otherGrantUrl)).text();
+  assert.match(anotherForm, /<strong>only-demo<\/strong>/);
+  assert.doesNotMatch(anotherForm, /Master scope|name="profile_id"/);
   const anotherNonce = /name="nonce"\s+value="([^"]+)"/.exec(anotherForm)?.[1];
   assert.ok(anotherNonce);
   const anotherApproval = await fetch(restarted.url + '/oauth/authorize', {
     method: 'POST', redirect: 'manual',
-    body: new URLSearchParams({ nonce: anotherNonce, decision: 'approve', password: 'super-strong-admin-pass-123', profile_id: 'only-demo' })
+    body: new URLSearchParams({ nonce: anotherNonce, decision: 'approve', password: 'super-strong-admin-pass-123' })
   });
   assert.equal(anotherApproval.status, 302);
   const anotherCode = new URL(anotherApproval.headers.get('location')).searchParams.get('code');
@@ -306,7 +333,46 @@ test('MCP Shelf built-in OAuth 2.1 + PKCE S256 server (discovery, DCR, password 
   assert.equal(anotherExchange.status, 200);
   const otherGrant = await anotherExchange.json();
   assert.equal((await bearerGet('/mcp/only-demo', otherGrant.access_token)).status, 200);
-  assert.equal((await bearerGet('/mcp', otherGrant.access_token)).status, 401);
+  const wrongAudience = await fetch(restarted.url + '/mcp', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + otherGrant.access_token }
+  });
+  assert.equal(wrongAudience.status, 401);
+  assert.match(wrongAudience.headers.get('www-authenticate'), /error="invalid_token"/);
+  assert.equal((await wrongAudience.json()).error, 'Invalid bearer token.');
+  const scopedClient = new Client({ name: 'oauth-profile-resource', version: '1' });
+  t.after(() => scopedClient.close());
+  await scopedClient.connect(httpClient(profileResource, { Authorization: 'Bearer ' + otherGrant.access_token }));
+  assert.ok((await scopedClient.listTools()).tools.some(tool => tool.name === 'search_tool'));
+  const scopedList = await scopedClient.callTool({ name: 'list_mcps', arguments: {} });
+  assert.deepEqual(scopedList.structuredContent.servers.map(server => server.id), ['demo']);
+  await scopedClient.close();
+
+  const foreignOrigin = await fetch(profileResource, {
+    headers: { Origin: 'https://other-client.example', Authorization: 'Bearer ' + otherGrant.access_token }
+  });
+  assert.equal(foreignOrigin.status, 403);
+  assert.equal((await foreignOrigin.json()).error, 'Origin not allowed.');
+
+  const unscopedUrl = new URL(otherGrantUrl);
+  unscopedUrl.searchParams.delete('resource');
+  const unscopedForm = await (await fetch(unscopedUrl)).text();
+  const unscopedNonce = /name="nonce"\s+value="([^"]+)"/.exec(unscopedForm)?.[1];
+  assert.ok(unscopedNonce);
+  const unscopedApproval = await fetch(unscopedUrl.origin + '/oauth/authorize', {
+    method: 'POST', redirect: 'manual',
+    body: new URLSearchParams({ nonce: unscopedNonce, decision: 'approve', password: 'super-strong-admin-pass-123' })
+  });
+  assert.equal(unscopedApproval.status, 302);
+  const unscopedCode = new URL(unscopedApproval.headers.get('location')).searchParams.get('code');
+  const misboundExchange = await fetch(restarted.url + '/oauth/token', {
+    method: 'POST', body: new URLSearchParams({
+      grant_type: 'authorization_code', code: unscopedCode, client_id: client.client_id,
+      redirect_uri: 'http://127.0.0.1:19999/cb', code_verifier: verifier, resource: profileResource
+    })
+  });
+  assert.equal(misboundExchange.status, 400);
+  assert.equal((await misboundExchange.json()).error, 'invalid_target');
 
   const replay = await refresh(tokData.refresh_token);
   assert.equal(replay.status, 400);
