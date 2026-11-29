@@ -8,26 +8,43 @@ permissions:
 
 jobs:
   protocol:
+    name: protocol (${{ matrix.os }}, node ${{ matrix.node }})
+    timeout-minutes: 10
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            node: '22'
+          - os: ubuntu-latest
+            node: '24'
+          - os: macos-latest
+            node: '24'
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
         with:
-          node-version: '22'
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
       - run: npm test
+      - name: Verify npm package tarball
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        run: npm pack --dry-run
 
   ui:
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
         with:
-          node-version: '22'
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
           cache: npm
       - run: npm ci
       - run: npm exec -- playwright-core install chromium --only-shell --with-deps

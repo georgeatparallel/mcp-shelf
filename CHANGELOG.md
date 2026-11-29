@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.9.1] - 2026-11-29
+
+- Upgrade the Docker runtime image from `node:22-slim` to `node:24-slim` and tighten `.dockerignore`.
+- Upgrade GitHub Actions workflows to native Node 24 actions (`actions/checkout@v7`, `actions/setup-node@v7`, and the Docker Buildx action suite), add Node 22 + 24 CI coverage, `npm pack --dry-run` verification, concurrency controls, job timeouts, and monthly Dependabot updates for Actions.
+
 ## [0.9.0] - 2026-11-29
 
 ### AI-native CLI

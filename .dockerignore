@@ -1,10 +1,14 @@
 node_modules
 .git
 .github
+.local-docs
 test
 docs
 *.log
 *.tgz
+*.md
+.env
+.env.*
 .DS_Store
 docker-compose.yml
 deploy
