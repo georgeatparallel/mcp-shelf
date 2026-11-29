@@ -217,6 +217,57 @@ test('profile scopes migrate with existing tokens and empty selections stay clos
  assert.equal(fs.readFileSync(backup, 'utf8'), original);
 });
 
+test('startup discovers approved tools without blocking admin requests', {timeout: 8_000}, async t => {
+ const f = await fixture(t);
+ const requested = [];
+ const slowStarted = Promise.withResolvers();
+ const finishSlow = Promise.withResolvers();
+ const upstream = http.createServer(async (req, res) => {
+  requested.push(req.url);
+  if (req.url === '/slow') {
+   slowStarted.resolve();
+   await finishSlow.promise;
+  }
+  res.writeHead(503).end();
+ });
+ await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+ t.after(() => {
+  finishSlow.resolve();
+  upstream.closeAllConnections();
+  upstream.close();
+ });
+ const url = 'http://127.0.0.1:' + upstream.address().port;
+ await f.api('servers', 'POST', demoSource(['echo']), 201);
+ for (const [id, enabled, allowlist] of [
+  ['slow', true, ['sample']],
+  ['unapproved', true, []],
+  ['disabled', false, ['sample']]
+ ]) {
+  await f.api('servers', 'POST', {id, enabled, allowlist, transport: 'http', url: url + '/' + id}, 201);
+ }
+
+ await f.restart();
+ await slowStarted.promise;
+ const starting = await f.get();
+ assert.equal(starting.startupDiscoveryPending, true);
+ assert.deepEqual(starting.servers.find(s => s.id === 'slow').allowlist, ['sample']);
+ finishSlow.resolve();
+ let settled;
+ do {
+  settled = await f.get();
+  if (settled.startupDiscoveryPending) await new Promise(resolve => setTimeout(resolve, 20));
+ } while (settled.startupDiscoveryPending);
+ assert.deepEqual(requested, ['/slow']);
+ const [demo, slow, unapproved, disabled] = settled.servers;
+ assert.equal(demo.status, 'ready');
+ assert.deepEqual(demo.allowlist, ['echo']);
+ assert.ok(demo.tools.some(tool => tool.name === 'echo'));
+ assert.equal(slow.status, 'error');
+ assert.deepEqual(slow.allowlist, ['sample']);
+ assert.equal(unapproved.status, 'idle');
+ assert.equal(disabled.status, 'disabled');
+});
+
 test('real stdio subprocess bridge and restart persistence', {timeout: 10_000}, async t=>{
  const f=await fixture(t);
  await f.api('servers','POST',demoSource(['add']),201);

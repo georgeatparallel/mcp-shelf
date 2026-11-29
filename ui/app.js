@@ -78,6 +78,7 @@ let allowOnly = false;
 let logSourceFilter = '';
 let logAutoRefresh = false;
 let logPollTimer = null;
+let startupDiscoveryTimer;
 let toastTimer;
 let editing;
 let originButton;
@@ -127,6 +128,31 @@ async function load() {
   state = await request('state');
   needsLogin = false;
   updateInstanceChrome();
+}
+
+function syncStartupDiscovery() {
+  clearTimeout(startupDiscoveryTimer);
+  if (needsLogin || !state?.startupDiscoveryPending || !['sources', 'tools'].includes(view)) return;
+
+  const canRefresh = () =>
+    !busy && !document.hidden && !document.querySelector('dialog[open]') &&
+    !document.activeElement?.closest('.tool textarea');
+  startupDiscoveryTimer = setTimeout(async () => {
+    if (canRefresh()) {
+      const previous = state;
+      try {
+        const next = await request('state');
+        if (state === previous && !next.startupDiscoveryPending && canRefresh()) {
+          state = next;
+          if (view === 'tools') toolRows($('#tool-results'));
+          if (view === 'sources') render();
+        }
+      } catch (err) {
+        if (err.authRequired) renderLogin();
+      }
+    }
+    syncStartupDiscovery();
+  }, 1000);
 }
 
 async function loadLogs() {
@@ -410,8 +436,8 @@ function batchToggle(rows, allow) {
 
 function toolRows(body) {
   const needle = q.trim().normalize('NFKC').toLowerCase();
-  const rows = state.servers
-    .filter((s) => !filter || s.id === filter)
+  const connections = state.servers.filter((s) => !filter || s.id === filter);
+  const rows = connections
     .flatMap((s) => s.tools.map((tl) => ({ s, tl })))
     .filter(
       ({ s, tl }) =>
@@ -422,6 +448,16 @@ function toolRows(body) {
             .toLowerCase()
             .includes(needle))
     );
+
+  const missingApprovals = connections.filter((s) => s.enabled).reduce((count, s) => {
+    const discovered = new Set(s.tools.map((tl) => tl.name));
+    return count + s.allowlist.filter((name) => !discovered.has(name)).length;
+  }, 0);
+  const discoveryNote = state.startupDiscoveryPending
+    ? t('tools.readingApproved')
+    : allowOnly && missingApprovals
+      ? t('tools.approvedUnavailable', { count: missingApprovals })
+      : '';
 
   const countLabel =
     rows.length > 300
@@ -473,6 +509,7 @@ function toolRows(body) {
     panel(
       t('tools.panel'),
       headExtra,
+      discoveryNote ? el('p', { class: 'inside sub', role: 'status' }, discoveryNote) : null,
       rows.length
         ? rows.slice(0, 300).map(({ s, tl }) => {
             const has = s.allowlist.includes(tl.name);
@@ -691,13 +728,13 @@ function toolRows(body) {
               detailsEl
             );
           })
-        : empty(t('tools.emptyTitle'), t('tools.emptyDesc'))
+        : !state.startupDiscoveryPending ? empty(t('tools.emptyTitle'), t('tools.emptyDesc')) : null
     )
   );
 }
 
 function tools() {
-  const body = el('div');
+  const body = el('div', { id: 'tool-results' });
   toolRows(body);
   const input = el('input', {
     type: 'search',
@@ -1207,6 +1244,7 @@ function render() {
   const views = { sources, tools, logs: logsView, meta, clients };
   $('#content').replaceChildren(...views[view]());
   $('#content').removeAttribute('aria-busy');
+  syncStartupDiscovery();
 }
 
 // Connection editor dialog

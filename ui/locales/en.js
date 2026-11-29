@@ -135,6 +135,8 @@ export default {
   'tools.badge.idempotentTip': 'Upstream hint: idempotent (informational only)',
   'tools.emptyTitle': 'No matching tools',
   'tools.emptyDesc': 'Fetch tools from an enabled connection or adjust your filters.',
+  'tools.readingApproved': 'Reading approved tools from upstream connections…',
+  'tools.approvedUnavailable': 'Approved tools missing from upstream catalogs ({count}). Your approvals are saved. Check Connections for details.',
   'logs.kicker': 'WORKSPACE / ACTIVITY',
   'logs.title': 'Activity Log',
   'logs.sub': 'Recent in-memory agent discovery, tool calls, and playground runs (cleared on restart; arguments are not persisted).',

@@ -47,8 +47,30 @@ try {
   await p.locator('#lang-select').selectOption('en');
   await p.getByRole('heading', { name: 'Connections', exact: true }).waitFor();
 
-  await p.getByRole('button', { name: 'Fetch Tools', exact: true }).click();
   await p.getByText('Connected', { exact: true }).waitFor();
+
+  // Simulate viewing the catalog while startup discovery is still completing.
+  let showPending = true;
+  const startingState = async route => {
+    if (!showPending) return route.continue();
+    const response = await route.fetch();
+    const state = await response.json();
+    state.startupDiscoveryPending = true;
+    state.servers = state.servers.map(server => ({ ...server, tools: [] }));
+    await route.fulfill({ response, json: state });
+  };
+  await p.route('**/api/state', startingState);
+  await p.goto(app.url + '/?startup-test#tools');
+  await p.getByRole('status').getByText('Reading approved tools from upstream connections…').waitFor();
+  await p.getByRole('checkbox', { name: 'Approved only' }).check();
+  await p.getByRole('searchbox', { name: 'Search tools' }).fill('echo');
+  showPending = false;
+  await p.getByRole('heading', { name: 'demo/echo', exact: true }).waitFor();
+  assert.equal(await p.locator('.tool').count(), 1);
+  assert.equal(await p.getByRole('searchbox', { name: 'Search tools' }).inputValue(), 'echo');
+  await p.getByRole('checkbox', { name: 'Approved only' }).uncheck();
+  await p.getByRole('searchbox', { name: 'Search tools' }).fill('');
+  await p.unroute('**/api/state', startingState);
 
   // Tools view: edit description (details stays open across save), search, and playground test
   await p.getByRole('button', { name: /Tool Catalog/ }).click();

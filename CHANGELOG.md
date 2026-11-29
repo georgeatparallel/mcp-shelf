@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.8.12] - 2026-11-29
+
+- Read the tool catalogs of enabled connections with saved approvals in the background at startup.
+- Update the workbench automatically when startup discovery finishes and show when approved tools are missing from upstream catalogs.
+
 ## [0.8.11] - 2026-11-29
 
 - Connect to legacy HTTP+SSE upstreams from the connection editor.

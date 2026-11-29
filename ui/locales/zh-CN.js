@@ -135,6 +135,8 @@ export default {
   'tools.badge.idempotentTip': '上游声明：幂等（仅供参考）',
   'tools.emptyTitle': '没有匹配的工具',
   'tools.emptyDesc': '先读取一个上游工具目录，或调整筛选条件。',
+  'tools.readingApproved': '正在读取已开放的工具…',
+  'tools.approvedUnavailable': '有 {count} 项已开放工具未出现在上游目录中，授权已保留。可在「连接管理」查看详情。',
   'logs.kicker': 'WORKSPACE / ACTIVITY',
   'logs.title': '调用记录',
   'logs.sub': '查看本机网关内存中最近的 Agent 工具发现、调用与拦截记录（重启后自动清空，不落盘敏感参数）。',
