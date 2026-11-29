@@ -50,6 +50,21 @@ try {
 
   await p.getByText('Connected', { exact: true }).waitFor();
 
+  let showCached = true;
+  const cachedState = async route => {
+    if (!showCached) return route.continue();
+    const response = await route.fetch();
+    const state = await response.json();
+    state.servers.find(server => server.id === 'demo').status = 'stale';
+    await route.fulfill({ response, json: state });
+  };
+  await p.route('**/api/state', cachedState);
+  await p.reload();
+  await p.getByText('Using cached tools · retrying', { exact: true }).waitFor();
+  showCached = false;
+  await p.getByText('Connected', { exact: true }).waitFor();
+  await p.unroute('**/api/state', cachedState);
+
   // Simulate viewing the catalog while startup discovery is still completing.
   let showPending = true;
   let echoDiscovered = false;

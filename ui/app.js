@@ -56,10 +56,12 @@ const routeKeys = {
 
 const statusKeys = {
   ready: 'status.ready',
+  stale: 'status.stale',
   disabled: 'status.disabled',
   idle: 'status.idle',
   error: 'status.error'
 };
+const statusStyles = { ready: 'ok', stale: 'warn', error: 'bad' };
 
 const logStatuses = {
   ok: ['log.ok', 'ok'],
@@ -78,7 +80,7 @@ let allowOnly = false;
 let logSourceFilter = '';
 let logAutoRefresh = false;
 let logPollTimer = null;
-let startupDiscoveryTimer;
+let discoveryTimer;
 let toastTimer;
 let editing;
 let originButton;
@@ -130,14 +132,15 @@ async function load() {
   updateInstanceChrome();
 }
 
-function syncStartupDiscovery() {
-  clearTimeout(startupDiscoveryTimer);
-  if (needsLogin || !state?.startupDiscoveryPending || !['sources', 'tools'].includes(view)) return;
+function syncDiscovery() {
+  clearTimeout(discoveryTimer);
+  const discoveryPending = state?.startupDiscoveryPending || state?.servers.some((s) => s.status === 'stale');
+  if (needsLogin || !discoveryPending || !['sources', 'tools'].includes(view)) return;
 
   const canRefresh = () =>
     !busy && !document.hidden && !document.querySelector('dialog[open]') &&
     !document.activeElement?.closest('.tool textarea');
-  startupDiscoveryTimer = setTimeout(async () => {
+  discoveryTimer = setTimeout(async () => {
     if (canRefresh()) {
       const previous = state;
       try {
@@ -157,7 +160,7 @@ function syncStartupDiscovery() {
         if (err.authRequired) renderLogin();
       }
     }
-    syncStartupDiscovery();
+    syncDiscovery();
   }, 2000);
 }
 
@@ -291,7 +294,7 @@ function sources() {
         )
       ),
       actions(
-        pill(t(statusKeys[s.status] || 'status.idle'), s.status === 'ready' ? 'ok' : s.status === 'error' ? 'bad' : ''),
+        pill(t(statusKeys[s.status] || 'status.idle'), statusStyles[s.status]),
         s.oauthStatus
           ? pill(
               s.oauthStatus === 'connected' ? t('sources.oauthConnected') : t('sources.oauthRequired'),
@@ -1251,7 +1254,7 @@ function render() {
   const views = { sources, tools, logs: logsView, meta, clients };
   $('#content').replaceChildren(...views[view]());
   $('#content').removeAttribute('aria-busy');
-  syncStartupDiscovery();
+  syncDiscovery();
 }
 
 // Connection editor dialog

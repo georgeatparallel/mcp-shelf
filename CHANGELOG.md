@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.8.16] - 2026-11-29
+
+- Keep the last successful tool catalog and schemas visible while an upstream refresh is in progress or has failed.
+- Identify stale catalogs in tool search and the workbench. Retry refreshes in the background with backoff and replace the cached catalog when the upstream recovers.
+
 ## [0.8.15] - 2026-11-29
 
 - Configure Bearer authentication for Streamable HTTP and legacy HTTP+SSE by pasting a token or entering an environment variable reference such as `${MY_MCP_TOKEN}`.

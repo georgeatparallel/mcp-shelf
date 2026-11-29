@@ -508,6 +508,109 @@ test('legacy HTTP+SSE upstream uses encrypted bearer auth and forwards approved 
   assert.deepEqual(await data(reconnected, 'call_tool', { tool_id: 'legacy/ping' }), { via: 'sse' });
 });
 
+test('SSE discovery serves the last good schemas during a failed refresh and recovers in the background', { timeout: 10_000 }, async t => {
+  const f = await fixture(t);
+  const agent = await f.bridge();
+  const originalSchema = { type: 'object', properties: { place: { type: 'string' } } };
+  const updatedSchema = { type: 'object', properties: { address: { type: 'string' } } };
+  let listAttempts = 0;
+  let invoked = 0;
+  const refreshStarted = Promise.withResolvers();
+  const finishRefresh = Promise.withResolvers();
+  const recoveryStarted = Promise.withResolvers();
+  const retryDelays = [];
+  const retryStaleCatalog = f.app.catalog.retryStaleCatalog;
+  t.mock.method(f.app.catalog, 'retryStaleCatalog', function (id, state, wait) {
+    retryDelays.push(wait);
+    retryStaleCatalog.call(this, id, state, retryDelays.length === 2 ? 0 : wait);
+  });
+  const sessions = new Map();
+  const upstream = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    if (req.method === 'GET' && url.pathname === '/sse') {
+      const transport = new SSEServerTransport('/messages', res);
+      const server = createMcp(
+        () => ({ tools: [{ name: 'lookup', inputSchema: listAttempts >= 4 ? updatedSchema : originalSchema }] }),
+        () => {
+          invoked++;
+          return { content: [{ type: 'text', text: 'called' }] };
+        }
+      );
+      sessions.set(transport.sessionId, transport);
+      res.once('close', () => {
+        sessions.delete(transport.sessionId);
+        void server.close();
+      });
+      await server.connect(transport);
+      return;
+    }
+    const transport = sessions.get(url.searchParams.get('sessionId'));
+    if (req.method !== 'POST' || !transport) return res.writeHead(404).end();
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const message = JSON.parse(raw);
+    if (message.method === 'tools/list') {
+      listAttempts++;
+      if ([2, 3, 5].includes(listAttempts)) {
+        refreshStarted.resolve();
+        await finishRefresh.promise;
+        res.writeHead(503).end();
+        return;
+      }
+      if (listAttempts === 4) recoveryStarted.resolve();
+    }
+    await transport.handlePostMessage(req, res, message);
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    finishRefresh.resolve();
+    upstream.closeAllConnections();
+    upstream.close();
+  });
+
+  const source = { id: 'maps', enabled: true, transport: 'sse', url: `http://127.0.0.1:${upstream.address().port}/sse`, allowlist: ['lookup'] };
+  const query = { server_id: source.id };
+  const exact = { tool_id: 'maps/lookup' };
+  await f.api('servers', 'POST', source, 201);
+  assert.deepEqual((await data(agent, 'search_tool', query)).matches[0].inputSchema, originalSchema);
+  const catalog = f.app.catalog.states.get(source.id);
+  catalog.at = Date.now() - 61_000;
+  assert.equal((await data(agent, 'list_mcps', query)).servers[0].status, 'ready');
+  await refreshStarted.promise;
+
+  const duringRefresh = await data(agent, 'search_tool', query);
+  assert.deepEqual(duringRefresh.matches[0].inputSchema, originalSchema);
+  assert.equal(listAttempts, 2);
+  finishRefresh.resolve();
+  await catalog.pending;
+  const stale = await data(agent, 'search_tool', query);
+  assert.deepEqual(stale.matches[0].inputSchema, originalSchema);
+  assert.deepEqual(stale.stale_servers, ['maps']);
+  assert.deepEqual(stale.unavailable_servers, []);
+  assert.deepEqual((await data(agent, 'search_tool', exact)).matches[0].inputSchema, originalSchema);
+  assert.deepEqual((await data(agent, 'list_mcps', query)).servers.map(s => [s.status, s.tool_count]), [['stale', 1]]);
+
+  assert.equal((await call(agent, 'call_tool', exact)).isError, true);
+  assert.equal(invoked, 0);
+  assert.equal(retryDelays.length, 2);
+  assert.ok(retryDelays[0] > 20_000 && retryDelays[0] <= 30_000);
+  assert.ok(retryDelays[1] > 50_000 && retryDelays[1] <= 60_000);
+  await recoveryStarted.promise;
+  await catalog.pending;
+  const recovered = await data(agent, 'search_tool', query);
+  assert.deepEqual(recovered.matches[0].inputSchema, updatedSchema);
+  assert.equal(recovered.stale_servers, undefined);
+  assert.equal(listAttempts, 4);
+
+  await f.api('servers/maps/refresh', 'POST', undefined, 502);
+  await f.api('servers/maps', 'PUT', { ...source, allowlist: [] });
+  assert.equal((await data(agent, 'search_tool', query)).total, 0);
+  await f.api('servers/maps', 'PUT', { ...source, enabled: false });
+  assert.equal(f.app.catalog.states.has(source.id), false);
+  assert.equal(listAttempts, 5);
+  assert.deepEqual((await data(agent, 'list_mcps', query)).servers, []);
+});
+
 test('mcpServers JSON adds connections atomically and persists only environment names', async t => {
   const f = await fixture(t);
   const remote = { type: 'http', url: 'https://example.com/mcp?view=docs' };

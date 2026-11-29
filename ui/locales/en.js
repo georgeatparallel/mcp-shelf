@@ -15,6 +15,7 @@ export default {
   'footer.remote': 'Remote instance',
   'loading': 'Loading configuration…',
   'status.ready': 'Connected',
+  'status.stale': 'Using cached tools · retrying',
   'status.disabled': 'Disabled',
   'status.idle': 'Not checked',
   'status.error': 'Error',

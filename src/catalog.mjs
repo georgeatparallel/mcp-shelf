@@ -185,6 +185,7 @@ const SENSITIVE_KEY = /token|secret|password|passwd|api[_-]?key|authorization|co
 const SEARCH_SCHEMA_BUDGET = 16_384;
 const BACKOFF_STEPS_MS = [30_000, 60_000, 120_000, 300_000];
 const STARTUP_RETRY_DELAYS_MS = [5_000, 15_000, 30_000];
+const hasCachedCatalog = (r) => r?.status === 'ready' || r?.status === 'stale';
 
 function redactValue(val, depth = 0) {
   if (depth > 5) return '[…]';
@@ -381,6 +382,7 @@ export class Catalog {
     this.states.delete(id);
     if (r) {
       r.invalid = true;
+      clearTimeout(r.retryTimer);
       void safeClose(r.client);
     }
   }
@@ -391,6 +393,7 @@ export class Catalog {
     await Promise.all(
       [...this.states.values()].map((r) => {
         r.invalid = true;
+        clearTimeout(r.retryTimer);
         return safeClose(r.client);
       })
     );
@@ -425,25 +428,17 @@ export class Catalog {
 
   async refresh(s, force = false, requireClient = false) {
     let r = this.states.get(s.id);
-    if (r?.pending) return r.pending;
+    const canServeCache = !force && !requireClient && hasCachedCatalog(r);
+    if (r?.pending) return canServeCache ? r : r.pending;
     const now = Date.now();
     if (!force && r) {
       // Circuit-breaker cooldown after repeated failures (avoids blocking search on dead upstreams)
-      if (!requireClient && r.status === 'error' && r.cooldownUntil && now < r.cooldownUntil) {
+      if (!requireClient && now < r.cooldownUntil) {
         return r;
       }
       // Fresh cache hit (if caller doesn't need an active client process, hibernated snapshot is valid)
-      if (now - r.at < 60_000 && (!requireClient || r.client)) {
+      if (r.status === 'ready' && now - r.at < 60_000 && (!requireClient || r.client)) {
         r.lastUsed = now;
-        return r;
-      }
-      // Stale-while-revalidate: serve existing tool snapshot immediately while refreshing in background
-      if (!requireClient && r.status === 'ready' && r.tools.length > 0) {
-        r.lastUsed = now;
-        const state = r;
-        state.pending = this.load(s, state).finally(() => {
-          state.pending = null;
-        });
         return r;
       }
     }
@@ -452,11 +447,23 @@ export class Catalog {
       this.states.set(s.id, r);
     }
     const state = r;
+    clearTimeout(state.retryTimer);
+    state.retryTimer = undefined;
     state.lastUsed = now;
     state.pending = this.load(s, state).finally(() => {
       state.pending = null;
     });
-    return state.pending;
+    // Discovery can use the last complete catalog while a refresh is in flight.
+    return canServeCache ? state : state.pending;
+  }
+
+  retryStaleCatalog(id, r, wait) {
+    if (r.invalid || r.status !== 'stale') return;
+    r.retryTimer = setTimeout(() => {
+      r.retryTimer = undefined;
+      const current = this.cfg.get().servers.find((s) => s.id === id);
+      if (current?.enabled && this.states.get(id) === r) void this.refresh(current, true);
+    }, wait).unref();
   }
 
   async refreshAll() {
@@ -581,14 +588,14 @@ export class Catalog {
     } catch (err) {
       const c = r.client;
       r.client = null;
-      r.tools = [];
-      r.status = 'error';
+      r.status = hasCachedCatalog(r) ? 'stale' : 'error';
       r.hibernated = false;
       r.failures = (r.failures || 0) + 1;
-      const delay = BACKOFF_STEPS_MS[Math.min(r.failures - 1, BACKOFF_STEPS_MS.length - 1)];
-      r.cooldownUntil = Date.now() + delay;
+      const retryDelay = BACKOFF_STEPS_MS[Math.min(r.failures - 1, BACKOFF_STEPS_MS.length - 1)];
+      r.cooldownUntil = Date.now() + retryDelay;
       r.error = hasPrivateCredentials(s) ? error : diagnoseConnectError(err, error, stderrTail);
       await safeClose(c);
+      this.retryStaleCatalog(s.id, r, Math.max(0, r.cooldownUntil - Date.now()));
     } finally {
       r.at = Date.now();
     }
@@ -701,6 +708,7 @@ export class Catalog {
         matches: t ? [this.view(s, t, true)] : [],
         total: t ? 1 : 0,
         next_offset: null,
+        ...(r?.status === 'stale' ? { stale_servers: [s.id] } : {}),
         ...(t
           ? {
               how_to_call: `Call MCP Shelf call_tool with {"tool_id":"${tool_id}","arguments":{...}}. Do NOT invoke "${tool_id}" directly as a host tool.`
@@ -770,11 +778,13 @@ export class Catalog {
       };
     });
 
+    const staleServers = rows.filter(([, r]) => r?.status === 'stale').map(([s]) => s.id);
     const out = {
       matches,
       total: ranked.length,
       next_offset: offset + limit < ranked.length ? offset + limit : null,
       unavailable_servers: rows.filter(([, r]) => r?.status === 'error').map(([s]) => s.id),
+      ...(staleServers.length ? { stale_servers: staleServers } : {}),
       ...(schemasOmitted > 0
         ? {
             schema_budget_note: `${schemasOmitted} result(s) omitted full inputSchema to stay within the 16 KB context budget; call search_tool with exact tool_id to fetch.`

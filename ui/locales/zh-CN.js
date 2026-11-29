@@ -15,6 +15,7 @@ export default {
   'footer.remote': '远程实例',
   'loading': '正在读取配置…',
   'status.ready': '已连接',
+  'status.stale': '使用工具缓存 · 重试中',
   'status.disabled': '已停用',
   'status.idle': '未检测',
   'status.error': '连接异常',
