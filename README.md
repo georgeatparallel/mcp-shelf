@@ -23,6 +23,12 @@ MCP Shelf is a lightweight, zero-build Model Context Protocol (MCP) gateway and 
 | Security & governance | Upstream tools exposed all-or-nothing | **Deny-by-default allowlist**, Ajv schema validation, live playground, and activity log |
 | Cross-device access | Tied to one machine | **Local & Remote modes** — run on loopback or deploy via Docker behind Caddy / NPM |
 
+## Architecture
+
+![MCP Shelf system architecture with agent and admin entry points, upstream transports, and persistent state](docs/architecture/system.en.png)
+
+[Tool discovery and access checks](docs/architecture/catalog.en.png) · [OAuth trust boundaries](docs/architecture/oauth.en.png) · [D2 sources](docs/architecture)
+
 ## How It Works (3 Meta-Tools)
 
 | Meta-Tool | Purpose |
@@ -34,6 +40,8 @@ MCP Shelf is a lightweight, zero-build Model Context Protocol (MCP) gateway and 
 Clients can receive `notifications/tools/list_changed` on the authenticated SSE stream opened with `GET /mcp` (or `GET /mcp/<profile>`). The stdio bridge forwards the same notification. Each `tools/list` request returns the current meta-tool descriptions. Run `search_tool` again to see edits to individual upstream tool descriptions. Clients that cache tool definitions and do not listen for notifications may need to reconnect. The summary in the model-facing tool definitions reflects configured approvals, so upstream discovery and health checks leave the prompt prefix stable. Use `list_mcps` or `search_tool` for current availability.
 
 The summary previews up to 20 connections, switching to a compact list of server IDs when the descriptions exceed its character budget. Use `list_mcps` with `next_offset` to page through the full catalog.
+
+At startup, Shelf reads enabled connections with saved tool approvals in the background. Failed reads are retried up to three times after waits of 5, 15, and 30 seconds. The workbench shows approved tools as their upstream catalogs become available.
 
 ## Quick Start
 
@@ -51,7 +59,8 @@ npm ci
 npm start
 ```
 
-Open **http://127.0.0.1:8787**:
+Open the [local workbench](http://127.0.0.1:8787) and set up your first connection.
+
 1. In **Connections**, choose a preset under **Templates**, use **Add Connection**, or paste JSON containing `mcpServers` with **Import JSON**. For a legacy SSE upstream, choose **Legacy HTTP+SSE** or use `"type": "sse"` in the JSON.
 2. Click **Fetch Tools** to test the connection. Review and approve the tools you want to expose in **Tool Catalog**.
 3. Open **Connect Agents**, copy the **Streamable HTTP** URL into your client, and sign in with OAuth 2.1 or set a Bearer token. Access profiles have their own URLs and credentials.
@@ -107,6 +116,8 @@ Use **Download Backup** in **Connections** to save Shelf connections, tool appro
 
 Choose **All enabled connections** or **Selected connections** for each access profile. An empty selection grants no connection access. Upgrading from v0.8.5 or earlier keeps the existing scope and credentials for each legacy profile and snapshots the original config to `config.v1.json` with mode `0600`.
 
+For OAuth on `/mcp/<profile>`, use that endpoint's full URL as the resource. The consent page binds the grant to the access profile in the URL.
+
 Older releases reject the new config format at startup. To roll back, stop the gateway, save a copy of the current config, and review the snapshot for permissions or credentials revoked since the upgrade before restoring it as `config.json`. Start the old version with the restored config. Any changes made after the snapshot need to be reapplied.
 
 When rolling back to v0.8.9 or earlier, use a configuration saved before you added upstream URLs with query strings.
@@ -117,7 +128,7 @@ The web workbench ships with built-in, zero-dependency i18n (**English** default
 
 ## Security Boundaries
 
-- Config stored at `~/.config/mcp-shelf/config.json` (mode `0600`). Secrets are referenced by environment variable name only (`envKeys` / `bearerEnv`) and never written to disk or exported.
+- Shelf stores local configuration at `~/.config/mcp-shelf/config.json` (mode `0600`). Environment credentials are referenced by name through `envKeys` and `bearerEnv`, private endpoint URLs are encrypted, and OAuth tokens are stored separately from configuration backups.
 - Local mode binds strictly to `127.0.0.1` with `Host`, `Origin`, `Sec-Fetch-Site`, and CSRF checks.
 - Newly discovered tools are blocked by default; changing upstream command, URL, or credential env names automatically resets approvals.
 - Request body limit 1 MiB, upstream output limit 512 KB, discovery timeout 12s, tool call timeout 30s, no automatic write retries.

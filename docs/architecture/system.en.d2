@@ -1,0 +1,194 @@
+direction: right
+vars: {
+  d2-config: {
+    layout-engine: tala
+    pad: 32
+  }
+}
+
+style.fill: "#F6F7F3"
+
+classes: {
+  title: {
+    shape: text
+    top: 0
+    left: 0
+    style: {
+      font-size: 33
+      bold: true
+      font-color: "#172C38"
+    }
+  }
+  card: {
+    width: 174
+    height: 72
+    style: {
+      fill: "#FFFFFF"
+      stroke: "#B6C8D1"
+      stroke-width: 1
+      border-radius: 9
+      font-color: "#203442"
+      font-size: 17
+    }
+  }
+  interface: {
+    width: 162
+    height: 72
+    style: {
+      fill: "#1A384A"
+      stroke: "#1A384A"
+      border-radius: 9
+      font-color: "#FFFFFF"
+      font-size: 17
+    }
+  }
+  emphasis: {
+    style: {
+      fill: "#DBEEE9"
+      stroke: "#73A7A0"
+      font-color: "#164844"
+    }
+  }
+  storage: {
+    style: {
+      fill: "#F6F0DC"
+      stroke: "#C5B47E"
+      font-color: "#59491F"
+    }
+  }
+  frame: {
+    label.near: top-left
+    style: {
+      fill: "#EAF0F2"
+      stroke: "#BACBD3"
+      stroke-width: 1
+      border-radius: 14
+      font-color: "#243D4B"
+      font-size: 20
+      bold: true
+    }
+  }
+  rpc: {
+    style: {
+      stroke: "#286E73"
+      stroke-width: 2
+      font-color: "#24575A"
+      font-size: 14
+    }
+  }
+  dependency: {
+    style: {
+      stroke: "#607989"
+      stroke-width: 1
+      stroke-dash: 4
+      font-color: "#435D6A"
+      font-size: 14
+    }
+  }
+}
+
+title: "MCP Shelf system architecture" {class: title}
+
+agent: "AI client\nHTTP / stdio" {
+  class: interface
+  top: 194
+  left: 0
+}
+browser: "Admin browser" {
+  class: interface
+  top: 341
+  left: 0
+}
+
+shelf: "MCP Shelf · Node.js process" {
+  class: frame
+  top: 86
+  left: 224
+  width: 658
+  height: 350
+
+  api: "MCP endpoint\nDefault or scoped URL\nOAuth / bearer" {
+    class: card
+    width: 190
+    top: 48
+    left: 24
+  }
+  catalog: "Tool catalog\nDiscovery and policy" {
+    class: [card; emphasis]
+    top: 48
+    left: 253
+  }
+  pool: "Client pool\nTransport adapters" {
+    class: card
+    width: 188
+    top: 48
+    left: 466
+  }
+  admin: "Admin API\nSessions / CSRF" {
+    class: card
+    width: 190
+    top: 195
+    left: 24
+  }
+  tasks: "Task manager\nAsync tool calls" {
+    class: card
+    top: 195
+    left: 253
+  }
+  oauth: "Upstream OAuth\nPKCE and token refresh" {
+    class: card
+    width: 188
+    top: 195
+    left: 466
+  }
+
+  api -> catalog: {class: rpc}
+  catalog -> pool: {class: rpc}
+  admin -> catalog: {class: dependency}
+  tasks -> catalog: {class: dependency}
+  pool -> oauth: {class: dependency}
+}
+
+remote: "Remote MCP server\nStreamable HTTP\nLegacy HTTP+SSE" {
+  class: card
+  width: 190
+  top: 149
+  left: 1072
+}
+process: "Local MCP process\nstdio · e.g. D2" {
+  class: card
+  width: 190
+  top: 261
+  left: 1072
+}
+
+disk: "Persistent state · atomic JSON / 0600" {
+  class: frame
+  label.near: top-center
+  style.fill: "#F3EEDC"
+  style.stroke: "#C9BC91"
+  top: 503
+  left: 224
+  width: 658
+  height: 140
+
+  config: "config.json\nConnections + profiles\nTool approvals" {
+    class: [card; storage]
+    width: 190
+    top: 0
+    left: 24
+  }
+  tokens: "oauth/*.json\nToken and grant state" {
+    class: [card; storage]
+    width: 188
+    top: 0
+    left: 466
+  }
+}
+
+agent -> shelf.api: "/mcp" {class: rpc}
+browser -> shelf.admin: "/api/*" {class: dependency}
+shelf.pool -> remote: {class: rpc}
+shelf.pool -> process: {class: rpc}
+shelf.admin -> disk.config: {class: dependency}
+shelf.oauth -> disk.tokens: {class: dependency}

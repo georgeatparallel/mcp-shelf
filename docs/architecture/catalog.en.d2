@@ -1,0 +1,220 @@
+direction: right
+vars: {
+  d2-config: {
+    layout-engine: tala
+    pad: 32
+  }
+}
+
+style.fill: "#F6F7F3"
+
+classes: {
+  title: {
+    shape: text
+    top: 0
+    left: 0
+    style: {
+      font-size: 33
+      bold: true
+      font-color: "#172C38"
+    }
+  }
+  card: {
+    width: 174
+    height: 72
+    style: {
+      fill: "#FFFFFF"
+      stroke: "#B6C8D1"
+      stroke-width: 1
+      border-radius: 9
+      font-color: "#203442"
+      font-size: 17
+    }
+  }
+  interface: {
+    width: 162
+    height: 72
+    style: {
+      fill: "#1A384A"
+      stroke: "#1A384A"
+      border-radius: 9
+      font-color: "#FFFFFF"
+      font-size: 17
+    }
+  }
+  emphasis: {
+    style: {
+      fill: "#DBEEE9"
+      stroke: "#73A7A0"
+      font-color: "#164844"
+    }
+  }
+  storage: {
+    style: {
+      fill: "#F6F0DC"
+      stroke: "#C5B47E"
+      font-color: "#59491F"
+    }
+  }
+  frame: {
+    label.near: top-left
+    style: {
+      fill: "#EAF0F2"
+      stroke: "#BACBD3"
+      stroke-width: 1
+      border-radius: 14
+      font-color: "#243D4B"
+      font-size: 20
+      bold: true
+    }
+  }
+  rpc: {
+    style: {
+      stroke: "#286E73"
+      stroke-width: 2
+      font-color: "#24575A"
+      font-size: 14
+    }
+  }
+  dependency: {
+    style: {
+      stroke: "#607989"
+      stroke-width: 1
+      stroke-dash: 4
+      font-color: "#435D6A"
+      font-size: 14
+    }
+  }
+}
+
+title: "Tool catalog and enforcement" {class: title}
+
+review: "Approval state" {
+  class: frame
+  style.fill: "#F3EEDC"
+  style.stroke: "#CABC91"
+  top: 82
+  left: 0
+  width: 544
+  height: 160
+
+  admin: "Tool Catalog UI\nApprove tools" {
+    class: card
+    top: 0
+    left: 0
+  }
+  approved: "config.json\nAllowlist + pinned hash" {
+    class: [card; storage]
+    width: 187
+    top: 0
+    left: 232
+  }
+  admin -> approved: {class: dependency}
+}
+
+catalog: "Live catalog state" {
+  class: frame
+  top: 82
+  left: 639
+  width: 572
+  height: 160
+
+  snapshot: "In-memory snapshot\nSchema + current hash" {
+    class: card
+    width: 185
+    top: 0
+    left: 0
+  }
+  refresh: "Catalog refresh\n60 s cache\nStartup retries" {
+    class: card
+    top: 0
+    left: 249
+  }
+  refresh -> snapshot: {class: dependency}
+}
+
+rules: "Shared policy\nScope + approvals + hash" {
+  class: [card; emphasis]
+  width: 258
+  height: 78
+  top: 299
+  left: 482
+}
+
+review.approved -> rules: "Saved approval" {class: dependency}
+catalog.snapshot -> rules: "Current schema" {class: dependency}
+
+operations: "Agent operations" {
+  class: frame
+  top: 420
+  left: 0
+  width: 1211
+  height: 327
+
+  search: "search_tool" {
+    class: interface
+    top: 0
+    left: 0
+  }
+  visibility: "Filter tool catalog" {
+    class: [card; emphasis]
+    top: 0
+    left: 214
+  }
+  results: "IDs and schemas\n16 KB schema budget" {
+    class: card
+    top: 0
+    left: 414
+  }
+
+  call: "call_tool\nCheck initial access" {
+    class: interface
+    top: 142
+    left: 0
+  }
+  active: "Require live client\nRefresh if needed" {
+    class: card
+    top: 142
+    left: 215
+  }
+  enforce: "Re-check policy\nBlock schema drift" {
+    class: [card; emphasis]
+    top: 142
+    left: 522
+  }
+  validate: "Ajv validation\nValidate inputs" {
+    class: card
+    top: 142
+    left: 730
+  }
+  dispatch: "Upstream client\nForward tool call" {
+    class: card
+    width: 160
+    top: 142
+    left: 931
+  }
+  blocked: "Schema changed\nRe-approval required" {
+    class: card
+    width: 203
+    top: 0
+    left: 805
+    style.fill: "#FBECE2"
+    style.stroke: "#CF9A7D"
+    style.font-color: "#793E2C"
+  }
+
+  search -> visibility: {class: rpc}
+  visibility -> results: {class: rpc}
+  call -> active: {class: rpc}
+  active -> enforce: {class: rpc}
+  enforce -> validate: {class: rpc}
+  enforce -> blocked: "Drift" {
+    class: dependency
+    style.stroke: "#B46040"
+    style.font-color: "#793E2C"
+  }
+  validate -> dispatch: {class: rpc}
+}
+
+rules -> operations.visibility: {class: dependency}
+rules -> operations.enforce: {class: dependency}

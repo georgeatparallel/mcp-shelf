@@ -1,0 +1,223 @@
+# 纯中文标签包含软连字符，供 D2 计算行高。
+direction: right
+vars: {
+  d2-config: {
+    layout-engine: tala
+    pad: 32
+  }
+}
+
+style.fill: "#F6F7F3"
+
+classes: {
+  title: {
+    shape: text
+    top: 0
+    left: 0
+    style: {
+      font-size: 33
+      bold: true
+      font-color: "#172C38"
+    }
+  }
+  card: {
+    label.near: center-center
+    width: 174
+    height: 72
+    style: {
+      fill: "#FFFFFF"
+      stroke: "#B6C8D1"
+      stroke-width: 1
+      border-radius: 9
+      font-color: "#203442"
+      font-size: 17
+    }
+  }
+  interface: {
+    label.near: center-center
+    width: 162
+    height: 72
+    style: {
+      fill: "#1A384A"
+      stroke: "#1A384A"
+      border-radius: 9
+      font-color: "#FFFFFF"
+      font-size: 17
+    }
+  }
+  emphasis: {
+    style: {
+      fill: "#DBEEE9"
+      stroke: "#73A7A0"
+      font-color: "#164844"
+    }
+  }
+  storage: {
+    style: {
+      fill: "#F6F0DC"
+      stroke: "#C5B47E"
+      font-color: "#59491F"
+    }
+  }
+  frame: {
+    label.near: top-left
+    style: {
+      fill: "#EAF0F2"
+      stroke: "#BACBD3"
+      stroke-width: 1
+      border-radius: 14
+      font-color: "#243D4B"
+      font-size: 20
+      bold: true
+    }
+  }
+  rpc: {
+    style: {
+      stroke: "#286E73"
+      stroke-width: 2
+      font-color: "#24575A"
+      font-size: 14
+    }
+  }
+  dependency: {
+    style: {
+      stroke: "#607989"
+      stroke-width: 1
+      stroke-dash: 4
+      font-color: "#435D6A"
+      font-size: 14
+    }
+  }
+}
+
+title: "工具发现与权限校验­" {class: title}
+
+review: "持久化授权­" {
+  class: frame
+  style.fill: "#F3EEDC"
+  style.stroke: "#CABC91"
+  top: 82
+  left: 0
+  width: 544
+  height: 160
+
+  admin: "工具目录页面­\n开放工具­" {
+    class: card
+    top: 0
+    left: 0
+  }
+  approved: "config.json\n允许列表与结构哈希­" {
+    class: [card; storage]
+    width: 187
+    top: 0
+    left: 232
+  }
+  admin -> approved: {class: dependency}
+}
+
+catalog: "实时工具目录­" {
+  class: frame
+  top: 82
+  left: 639
+  width: 572
+  height: 160
+
+  snapshot: "内存目录快照­\n参数结构与当前哈希­" {
+    class: card
+    width: 185
+    top: 0
+    left: 0
+  }
+  refresh: "读取工具目录­\n缓存 60 秒\n启动失败自动重试­" {
+    class: card
+    top: 0
+    left: 249
+  }
+  refresh -> snapshot: {class: dependency}
+}
+
+rules: "权限校验­\n视角、授权与结构哈希­" {
+  class: [card; emphasis]
+  width: 258
+  height: 78
+  top: 299
+  left: 482
+}
+
+review.approved -> rules: "已保存的授权­" {class: dependency}
+catalog.snapshot -> rules: "上游参数结构­" {class: dependency}
+
+operations: "Agent 操作" {
+  class: frame
+  top: 420
+  left: 0
+  width: 1211
+  height: 327
+
+  search: "search_tool" {
+    class: interface
+    top: 0
+    left: 0
+  }
+  visibility: "筛选工具目录­" {
+    class: [card; emphasis]
+    top: 0
+    left: 214
+  }
+  results: "工具 ID 与参数结构\n结构预算 16 KB" {
+    class: card
+    top: 0
+    left: 414
+  }
+
+  call: "call_tool\n初步检查权限­" {
+    class: interface
+    top: 142
+    left: 0
+  }
+  active: "建立上游连接­\n需要时读取工具­" {
+    class: card
+    top: 142
+    left: 215
+  }
+  enforce: "再次检查权限­\n拦截结构变化­" {
+    class: [card; emphasis]
+    top: 142
+    left: 522
+  }
+  validate: "Ajv 校验\n验证调用参数­" {
+    class: card
+    top: 142
+    left: 730
+  }
+  dispatch: "上游客户端­\n转发工具调用­" {
+    class: card
+    width: 160
+    top: 142
+    left: 931
+  }
+  blocked: "参数结构已变化­\n需要重新授权­" {
+    class: card
+    width: 203
+    top: 0
+    left: 805
+    style.fill: "#FBECE2"
+    style.stroke: "#CF9A7D"
+    style.font-color: "#793E2C"
+  }
+
+  search -> visibility: {class: rpc}
+  visibility -> results: {class: rpc}
+  call -> active: {class: rpc}
+  active -> enforce: {class: rpc}
+  enforce -> validate: {class: rpc}
+  enforce -> blocked: "检测到变化­" {
+    class: dependency
+    style.stroke: "#B46040"
+    style.font-color: "#793E2C"
+  }
+  validate -> dispatch: {class: rpc}
+}
+
+rules -> operations.visibility: {class: dependency}
+rules -> operations.enforce: {class: dependency}

@@ -1,0 +1,187 @@
+direction: right
+vars: {
+  d2-config: {
+    layout-engine: tala
+    pad: 32
+  }
+}
+
+style.fill: "#F6F7F3"
+
+classes: {
+  title: {
+    shape: text
+    top: 0
+    left: 0
+    style: {
+      font-size: 33
+      bold: true
+      font-color: "#172C38"
+    }
+  }
+  card: {
+    width: 174
+    height: 72
+    style: {
+      fill: "#FFFFFF"
+      stroke: "#B6C8D1"
+      stroke-width: 1
+      border-radius: 9
+      font-color: "#203442"
+      font-size: 17
+    }
+  }
+  interface: {
+    width: 162
+    height: 72
+    style: {
+      fill: "#1A384A"
+      stroke: "#1A384A"
+      border-radius: 9
+      font-color: "#FFFFFF"
+      font-size: 17
+    }
+  }
+  emphasis: {
+    style: {
+      fill: "#DBEEE9"
+      stroke: "#73A7A0"
+      font-color: "#164844"
+    }
+  }
+  storage: {
+    style: {
+      fill: "#F6F0DC"
+      stroke: "#C5B47E"
+      font-color: "#59491F"
+    }
+  }
+  frame: {
+    label.near: top-left
+    style: {
+      fill: "#EAF0F2"
+      stroke: "#BACBD3"
+      stroke-width: 1
+      border-radius: 14
+      font-color: "#243D4B"
+      font-size: 20
+      bold: true
+    }
+  }
+  rpc: {
+    style: {
+      stroke: "#286E73"
+      stroke-width: 2
+      font-color: "#24575A"
+      font-size: 14
+    }
+  }
+  dependency: {
+    style: {
+      stroke: "#607989"
+      stroke-width: 1
+      stroke-dash: 4
+      font-color: "#435D6A"
+      font-size: 14
+    }
+  }
+}
+
+title: "OAuth trust boundaries" {class: title}
+
+agent: "MCP client" {
+  class: interface
+  top: 203
+  left: 0
+}
+browser: "Admin browser" {
+  class: interface
+  top: 537
+  left: 0
+}
+
+inbound: "Client-facing OAuth · Shelf issues tokens" {
+  class: frame
+  top: 82
+  left: 260
+  width: 665
+  height: 350
+
+  issuer: "Shelf OAuth server\nPKCE + resource binding" {
+    class: [card; emphasis]
+    width: 223
+    top: 0
+    left: 0
+  }
+  gate: "MCP token check\nResource + access profile" {
+    class: card
+    width: 223
+    top: 140
+    left: 0
+  }
+  state: "oauth/_server.json\nGrants and token hashes" {
+    class: [card; storage]
+    width: 211
+    top: 0
+    left: 338
+  }
+  catalog: "Tool catalog\nScoped calls and search" {
+    class: card
+    width: 211
+    top: 140
+    left: 338
+  }
+
+  issuer -> state: "Persist" {class: dependency}
+  gate -> issuer: "Resolve" {class: dependency}
+  gate -> catalog: {class: rpc}
+}
+
+outbound: "Upstream OAuth · provider issues tokens" {
+  class: frame
+  top: 477
+  left: 260
+  width: 665
+  height: 345
+
+  oauth: "Shelf OAuth client\nPKCE and refresh" {
+    class: [card; emphasis]
+    width: 211
+    top: 0
+    left: 338
+  }
+  state: "oauth/<source>.json\nPer-source tokens" {
+    class: [card; storage]
+    width: 223
+    top: 140
+    left: 0
+  }
+  adapter: "HTTP client adapter\nAttach upstream token" {
+    class: card
+    width: 211
+    top: 140
+    left: 338
+  }
+
+  oauth -> state: "Save tokens" {class: dependency}
+  adapter -> state: "Load token" {class: dependency}
+}
+
+authority: "Upstream OAuth server\nAuthorize and issue tokens" {
+  class: card
+  width: 229
+  top: 537
+  left: 1080
+}
+resource: "Protected MCP server\nStreamable HTTP\nLegacy HTTP+SSE" {
+  class: card
+  width: 229
+  top: 677
+  left: 1080
+}
+
+agent -> inbound.issuer: "Authorize / refresh" {class: rpc}
+agent -> inbound.gate: "Bearer token" {class: rpc}
+browser -> outbound.oauth: "Start sign-in" {class: dependency}
+outbound.oauth <-> authority: "PKCE / refresh" {class: rpc}
+outbound.adapter -> resource: "Bearer token" {class: rpc}
