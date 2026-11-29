@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.8.15] - 2026-11-29
+
+- Configure Bearer authentication for Streamable HTTP and legacy HTTP+SSE by pasting a token or entering an environment variable reference such as `${MY_MCP_TOKEN}`.
+- Encrypt pasted Bearer tokens at rest and keep saved tokens hidden when editing a connection. Changing the token resets tool approvals for that connection.
+
 ## [0.8.14] - 2026-11-29
 
 - Bind OAuth consent on a profile endpoint to the profile in its resource URL. Grants created with a mismatched profile now require reauthorization.

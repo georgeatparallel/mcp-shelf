@@ -60,7 +60,7 @@
         </button>
       </nav>
       <footer>
-        <i class="live"></i> <span id="mode-label"></span> <small>v0.8.14</small>
+        <i class="live"></i> <span id="mode-label"></span> <small>v0.8.15</small>
       </footer>
     </aside>
     <main>
@@ -115,14 +115,18 @@
           <label><span data-i18n="dialog.authMode">Authentication</span>
             <select name="authMode">
               <option value="none" data-i18n="dialog.authNone">None</option>
-              <option value="bearer" data-i18n="dialog.authBearer">Bearer token (env var)</option>
+              <option value="bearer" data-i18n="dialog.authBearer">Bearer token</option>
               <option value="oauth" data-i18n="dialog.authOauth">OAuth 2.1 (browser sign-in)</option>
             </select>
           </label>
-          <label id="bearer-wrap" hidden><span data-i18n="dialog.bearerEnv">Bearer token env var name (optional)</span><input name="bearerEnv" placeholder="MY_MCP_TOKEN"></label>
+          <div id="bearer-wrap" hidden>
+            <label><span data-i18n="dialog.bearerToken">Bearer token</span><input name="bearerToken" type="password" autocomplete="new-password" maxlength="8192" aria-describedby="bearer-hint"></label>
+            <p class="tip" id="bearer-hint" data-i18n="dialog.bearerHint">Paste a token to save it encrypted, or enter ${MY_MCP_TOKEN} to use a server environment variable.</p>
+            <p class="tip" id="bearer-saved-hint" data-i18n="dialog.bearerSavedHint" hidden>Leave blank to keep the saved token.</p>
+          </div>
         </div>
         <label class="check"><input type="checkbox" name="enabled" checked><span data-i18n="dialog.enabled">Enable connection</span></label>
-        <p class="tip" data-i18n="dialog.tip">Only add trusted servers. Local stdio processes run with your user permissions. Changing command, URL, or credential env names resets existing approvals.</p>
+        <p class="tip" data-i18n="dialog.tip">Only add trusted servers. Local stdio processes run with your user permissions. Changing the command, URL, or credential settings resets tool approvals.</p>
         <p id="error" role="alert"></p>
       </div>
       <footer class="actions">

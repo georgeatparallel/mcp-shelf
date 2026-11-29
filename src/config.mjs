@@ -5,7 +5,7 @@ import { createCipheriv, createDecipheriv, randomBytes, timingSafeEqual } from '
 import { fileURLToPath } from 'node:url';
 
 export const APP_NAME = 'mcp-shelf';
-export const APP_VERSION = '0.8.14';
+export const APP_VERSION = '0.8.15';
 const CONFIG_VERSION = 2;
 export const DEFAULT_PORT = 8787;
 export const CLI_PATH = fileURLToPath(new URL('./main.mjs', import.meta.url));
@@ -65,6 +65,8 @@ export const serverId = /^[a-z][a-z0-9_-]{0,47}$/;
 export const toolName = /^[A-Za-z0-9_.-]{1,128}$/;
 export const envName = /^(?!(?:constructor|prototype|__proto__)$)[A-Za-z_][A-Za-z0-9_]*$/;
 export const toolId = /^[a-z][a-z0-9_-]{0,47}\/[A-Za-z0-9_.-]{1,128}$/;
+const sealedCredential = /^v1\.[\w-]{16}\.[\w-]{22}\.[\w-]{1,25000}$/;
+const bearerEnvReference = /^\$\{([^{}]*)\}$/;
 
 export const token = () => randomBytes(32).toString('hex');
 export const jsz = (x) => Buffer.byteLength(JSON.stringify(x));
@@ -219,7 +221,7 @@ export function source(v) {
   }
   const privateEndpoint = v.privateEndpoint;
   if (privateEndpoint !== undefined && (
-    typeof privateEndpoint !== 'string' || !/^v1\.[\w-]{16}\.[\w-]{22}\.[\w-]{1,25000}$/.test(privateEndpoint)
+    typeof privateEndpoint !== 'string' || !sealedCredential.test(privateEndpoint)
   )) throw fail('Invalid encrypted remote URL.');
   const endpoint = privateEndpoint ? { url: '', privateEndpoint } : { url: remoteUrl(v.url) };
   const bearerEnv = limited(v.bearerEnv, 'Bearer 变量名', 100);
@@ -233,7 +235,17 @@ export function source(v) {
       : rawMode === 'bearer' || (!rawMode && bearerEnv)
         ? 'bearer'
         : 'none';
-  return { ...common, ...endpoint, authMode, bearerEnv: authMode === 'bearer' ? bearerEnv : '' };
+  const privateBearerToken = authMode === 'bearer' ? v.privateBearerToken : undefined;
+  if (privateBearerToken !== undefined && (
+    bearerEnv || typeof privateBearerToken !== 'string' || !sealedCredential.test(privateBearerToken)
+  )) throw fail('Invalid encrypted Bearer token.');
+  return {
+    ...common,
+    ...endpoint,
+    authMode,
+    bearerEnv: authMode === 'bearer' ? bearerEnv : '',
+    ...(privateBearerToken ? { privateBearerToken } : {})
+  };
 }
 
 export function importConnections(payload, existing, prepareSource) {
@@ -295,7 +307,10 @@ export function importConnections(payload, existing, prepareSource) {
 }
 
 export const signature = (s) =>
-  JSON.stringify([s.transport, s.command, s.cwd, s.args, s.envKeys, s.privateEndpoint || s.url, s.authMode, s.bearerEnv]);
+  JSON.stringify([
+    s.transport, s.command, s.cwd, s.args, s.envKeys, s.privateEndpoint || s.url,
+    s.authMode, s.bearerEnv, s.privateBearerToken
+  ]);
 
 function endpointKey(dir, create) {
   const keyDir = path.join(dir, 'oauth');
@@ -313,30 +328,70 @@ function endpointKey(dir, create) {
     }
   }
   const { key } = JSON.parse(fs.readFileSync(file, 'utf8'));
-  if (typeof key !== 'string' || !/^[\da-f]{64}$/.test(key)) throw new Error('Invalid remote URL key');
+  if (typeof key !== 'string' || !/^[\da-f]{64}$/.test(key)) throw new Error('Invalid remote credential key');
   return Buffer.from(key, 'hex');
 }
 
-function sealEndpoint(dir, id, url) {
-  if (!serverId.test(id)) throw fail('Invalid connection ID.');
+function sealCredential(dir, scope, value) {
   const nonce = randomBytes(12);
   const cipher = createCipheriv('aes-256-gcm', endpointKey(dir, true), nonce);
-  cipher.setAAD(Buffer.from(id));
-  const encrypted = Buffer.concat([cipher.update(remoteUrl(url, true), 'utf8'), cipher.final()]);
+  cipher.setAAD(Buffer.from(scope));
+  const encrypted = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
   return 'v1.' + [nonce, cipher.getAuthTag(), encrypted].map(part => part.toString('base64url')).join('.');
+}
+
+function openCredential(dir, scope, sealed) {
+  const [nonce, tag, data] = sealed.split('.').slice(1).map(part => Buffer.from(part, 'base64url'));
+  const decipher = createDecipheriv('aes-256-gcm', endpointKey(dir, false), nonce);
+  decipher.setAAD(Buffer.from(scope));
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
 }
 
 function resolveEndpoint(dir, connection) {
   if (!connection.privateEndpoint) return connection.url;
   try {
-    const [nonce, tag, data] = connection.privateEndpoint.split('.').slice(1).map(part => Buffer.from(part, 'base64url'));
-    const decipher = createDecipheriv('aes-256-gcm', endpointKey(dir, false), nonce);
-    decipher.setAAD(Buffer.from(connection.id));
-    decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+    return openCredential(dir, connection.id, connection.privateEndpoint);
   } catch {
     throw fail('The saved remote URL is unavailable. Enter it again in Edit Connection.');
   }
+}
+
+function resolveBearerToken(dir, connection) {
+  if (connection.privateBearerToken) {
+    try {
+      return openCredential(dir, `bearer:${connection.id}`, connection.privateBearerToken);
+    } catch {
+      throw fail('The saved Bearer token is unavailable. Enter it again in Edit Connection.');
+    }
+  }
+  if (!connection.bearerEnv) return '';
+  const value = process.env[connection.bearerEnv];
+  if (!value) throw fail(`Missing Bearer environment variable: ${connection.bearerEnv}.`);
+  return value;
+}
+
+function prepareBearer(dir, v, previous) {
+  if (v.authMode !== 'bearer' || (v.transport !== 'http' && v.transport !== 'sse')) return {};
+  const savedToken = previous?.privateBearerToken;
+  if (v.bearerToken === undefined) return { privateBearerToken: v.bearerEnv ? undefined : savedToken };
+  if (typeof v.bearerToken !== 'string' || v.bearerToken.length > 8192) throw fail('Invalid Bearer token.');
+  const value = v.bearerToken.trim();
+  if (!value && savedToken) return { bearerEnv: '', privateBearerToken: savedToken };
+  const reference = bearerEnvReference.exec(value);
+  if (reference) {
+    if (!isAllowedEnvName(reference[1])) throw fail('Invalid or protected Bearer environment variable name.');
+    return { bearerEnv: reference[1] };
+  }
+  if (!/^[\x21-\x7e]+$/.test(value)) throw fail('Enter a Bearer token or an environment variable reference.');
+  if (savedToken) {
+    try {
+      if (same(resolveBearerToken(dir, previous), value)) return { bearerEnv: '', privateBearerToken: savedToken };
+    } catch {
+      // A replacement can repair a saved credential whose key was lost.
+    }
+  }
+  return { bearerEnv: '', privateBearerToken: sealCredential(dir, `bearer:${v.id}`, value) };
 }
 
 export function profile(v) {
@@ -496,14 +551,17 @@ export function openConfig(dir) {
     get: () => cfg,
     prepareSource(v, previous) {
       if (!rec(v)) throw fail('Invalid connection configuration.');
+      if (typeof v.id !== 'string' || !serverId.test(v.id)) throw fail('Invalid connection ID.');
       const privateUrl = v.privateUrl === true && (v.transport === 'http' || v.transport === 'sse');
       const keepPrivateUrl = v.url === '' || v.url === undefined;
       const privateEndpoint = privateUrl
-        ? (keepPrivateUrl && previous?.privateEndpoint) || sealEndpoint(dir, v.id, v.url)
+        ? (keepPrivateUrl && previous?.privateEndpoint) || sealCredential(dir, v.id, remoteUrl(v.url, true))
         : undefined;
-      return source({ ...v, privateEndpoint });
+      const bearer = prepareBearer(dir, v, previous);
+      return source({ ...v, privateEndpoint, privateBearerToken: undefined, ...bearer });
     },
     resolveEndpoint: (connection) => resolveEndpoint(dir, connection),
+    resolveBearerToken: (connection) => resolveBearerToken(dir, connection),
     save(next) {
       const temp = path.join(dir, '.save-' + token());
       try {

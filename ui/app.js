@@ -1277,8 +1277,12 @@ function transport() {
   const urlLabel = $('#connection-url-label');
   urlLabel.dataset.i18n = sse ? 'dialog.sseUrl' : 'dialog.url';
   urlLabel.textContent = t(urlLabel.dataset.i18n);
-  const authMode = f('authMode').value;
-  $('#bearer-wrap').hidden = std || authMode !== 'bearer';
+  const useBearer = !std && f('authMode').value === 'bearer';
+  const tokenStored = editing?.bearerTokenStored;
+  $('#bearer-wrap').hidden = !useBearer;
+  $('#bearer-saved-hint').hidden = !tokenStored;
+  f('bearerToken').required = useBearer && !tokenStored;
+  f('bearerToken').setAttribute('aria-describedby', tokenStored ? 'bearer-hint bearer-saved-hint' : 'bearer-hint');
 }
 
 function openEditor(s, button, isPrefill = false) {
@@ -1286,10 +1290,11 @@ function openEditor(s, button, isPrefill = false) {
   originButton = button;
   form.reset();
   f('id').readOnly = !!editing;
-  for (const k of ['id', 'label', 'description', 'transport', 'command', 'cwd', 'url', 'authMode', 'bearerEnv']) {
+  for (const k of ['id', 'label', 'description', 'transport', 'command', 'cwd', 'url', 'authMode']) {
     if (s?.[k]) f(k).value = s[k];
   }
   if (!s?.authMode) f('authMode').value = s?.bearerEnv ? 'bearer' : 'none';
+  if (s?.bearerEnv) f('bearerToken').value = '${' + s.bearerEnv + '}';
   f('privateUrl').checked = s?.privateUrl === true;
   f('enabled').checked = s ? s.enabled : true;
   f('args').value = s?.args ? JSON.stringify(s.args) : '';
@@ -1316,7 +1321,10 @@ function openEditor(s, button, isPrefill = false) {
 }
 
 $('#x').onclick = $('#cancel').onclick = () => dialog.close();
-dialog.addEventListener('close', () => originButton?.focus());
+dialog.addEventListener('close', () => {
+  f('bearerToken').value = '';
+  originButton?.focus();
+});
 f('transport').addEventListener('change', transport);
 f('authMode').addEventListener('change', transport);
 f('privateUrl').addEventListener('change', transport);
@@ -1337,7 +1345,7 @@ form.addEventListener('submit', async (e) => {
   }
   const data = {
     ...Object.fromEntries(
-      ['id', 'label', 'description', 'transport', 'command', 'cwd', 'url', 'authMode', 'bearerEnv'].map((k) => [
+      ['id', 'label', 'description', 'transport', 'command', 'cwd', 'url', 'authMode'].map((k) => [
         k,
         f(k).value
       ])
@@ -1347,6 +1355,7 @@ form.addEventListener('submit', async (e) => {
     privateUrl: f('privateUrl').checked,
     enabled: f('enabled').checked
   };
+  if (data.transport !== 'stdio' && data.authMode === 'bearer') data.bearerToken = f('bearerToken').value;
   const submit = form.querySelector('[type=submit]');
   submit.disabled = true;
   try {

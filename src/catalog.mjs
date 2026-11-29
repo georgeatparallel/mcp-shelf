@@ -176,6 +176,8 @@ function missingEnvKeysFor(s) {
   return [];
 }
 
+const hasPrivateCredentials = (s) => Boolean(s.privateEndpoint || s.privateBearerToken);
+
 const profileAllows = (profile, sid) =>
   !profile || profile.scope === 'all' || (profile.scope === 'selected' && profile.servers.includes(sid));
 
@@ -504,14 +506,14 @@ export class Catalog {
             const provider = this.oauthStore.createProvider(s.id);
             transport = remoteClient(endpoint, {}, provider, this.oauthStore.fetchFor(s.id));
           } else {
-            if (s.bearerEnv && !process.env[s.bearerEnv]) {
-              error = `Missing Bearer environment variable: ${s.bearerEnv}.`;
-              throw new Error('');
+            let token;
+            try {
+              token = this.cfg.resolveBearerToken(s);
+            } catch (err) {
+              error = err.message;
+              throw new Error();
             }
-            transport = remoteClient(
-              endpoint,
-              s.bearerEnv ? { Authorization: 'Bearer ' + process.env[s.bearerEnv] } : {}
-            );
+            transport = remoteClient(endpoint, token ? { Authorization: 'Bearer ' + token } : {});
           }
         }
         const c = newClient();
@@ -585,7 +587,7 @@ export class Catalog {
       r.failures = (r.failures || 0) + 1;
       const delay = BACKOFF_STEPS_MS[Math.min(r.failures - 1, BACKOFF_STEPS_MS.length - 1)];
       r.cooldownUntil = Date.now() + delay;
-      r.error = s.privateEndpoint ? error : diagnoseConnectError(err, error, stderrTail);
+      r.error = hasPrivateCredentials(s) ? error : diagnoseConnectError(err, error, stderrTail);
       await safeClose(c);
     } finally {
       r.at = Date.now();
@@ -617,10 +619,11 @@ export class Catalog {
   snapshot() {
     return this.cfg.get().servers.map((s) => {
       const r = this.states.get(s.id);
-      const { privateEndpoint, ...connection } = s;
+      const { privateEndpoint, privateBearerToken, ...connection } = s;
       return {
         ...connection,
         ...(privateEndpoint ? { privateUrl: true } : {}),
+        ...(privateBearerToken ? { bearerTokenStored: true } : {}),
         status: s.enabled ? r?.status || 'idle' : 'disabled',
         error: s.enabled ? r?.error || null : null,
         oauthStatus: s.authMode === 'oauth' ? this.oauthStore?.getStatus(s.id) || 'required' : null,
@@ -834,7 +837,7 @@ export class Catalog {
       });
       return answer('Gateway capacity reached.', true);
     }
-    const withDetails = () => !s.privateEndpoint && this.cfg.get().settings?.logDetails === true;
+    const withDetails = () => !hasPrivateCredentials(s) && this.cfg.get().settings?.logDetails === true;
     const argsPreview = withDetails() ? previewJson(a) : undefined;
     this.calls++;
     try {
@@ -941,7 +944,7 @@ export class Catalog {
       });
       return result;
     } catch (err) {
-      const reason = s.privateEndpoint ? '' : cleanMsg(err?.message, 120);
+      const reason = hasPrivateCredentials(s) ? '' : cleanMsg(err?.message, 120);
       this.record({
         source,
         action: 'call_tool',

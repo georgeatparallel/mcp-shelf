@@ -359,14 +359,87 @@ test('Streamable HTTP upstream, pagination, separate bearer, exact result and no
  assert.deepEqual((await f.get()).servers[0].allowlist,[]);
 });
 
-test('legacy HTTP+SSE upstream uses bearer auth and forwards approved tool calls', async t => {
+test('a single Bearer input accepts an encrypted token or a server environment reference', async t => {
+  const f = await fixture(t);
+  const token = 'fixture-token.with+/=-characters';
+  const replacement = 'fixture-replacement-token';
+  const env = 'SHELF_TEST_BEARER_REFERENCE';
+  const reference = '${' + env + '}';
+  process.env[env] = replacement;
+  t.after(() => delete process.env[env]);
+
+  let expectedToken = token;
+  const upstream = http.createServer(async (req, res) => {
+    if (req.method !== 'POST' || req.headers.authorization !== 'Bearer ' + expectedToken) {
+      res.writeHead(401).end(req.headers.authorization || 'Missing authorization');
+      return;
+    }
+    const server = createMcp(
+      () => ({ tools: [{ name: 'ping', inputSchema: { type: 'object' } }] }),
+      () => ({ structuredContent: { ok: true }, content: [{ type: 'text', text: 'pong' }] })
+    );
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+    await server.connect(transport);
+    res.once('close', () => void server.close());
+    await transport.handleRequest(req, res);
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    upstream.closeAllConnections();
+    upstream.close();
+  });
+
+  const source = {
+    id: 'encrypted', transport: 'http', enabled: true, authMode: 'bearer',
+    url: `http://127.0.0.1:${upstream.address().port}/mcp`, allowlist: ['ping']
+  };
+  for (const invalid of ['', '${MCP_SHELF_ADMIN_PASSWORD}', 'Bearer ' + token]) {
+    const rejected = await f.api('servers', 'POST', { ...source, bearerToken: invalid }, 400);
+    assert.equal(rejected.error.includes(token), false);
+  }
+  await f.api('servers', 'POST', { ...source, bearerToken: ` ${token} ` }, 201);
+  await f.api('servers/encrypted/refresh', 'POST');
+  const snapshot = (await f.get()).servers[0];
+  assert.equal(snapshot.bearerTokenStored, true);
+  assert.equal(snapshot.privateBearerToken, undefined);
+  assert.equal(JSON.stringify(snapshot).includes(token), false);
+  const backup = await f.api('backup', 'GET');
+  assert.match(backup.servers[0].privateBearerToken, /^v1\./);
+  assert.equal(JSON.stringify(backup).includes(token), false);
+  assert.equal(fs.readFileSync(f.app.config.file, 'utf8').includes(token), false);
+
+  for (const bearerToken of ['', token]) {
+    const edited = await f.api('servers/encrypted', 'PUT', { ...snapshot, label: 'Edited', bearerToken });
+    assert.equal(edited.permissions_reset, false);
+  }
+  await f.api('servers/encrypted', 'DELETE');
+  await f.api('restore', 'POST', backup);
+  await f.restart();
+  const gateway = await f.bridge();
+  assert.deepEqual(await data(gateway, 'call_tool', { tool_id: 'encrypted/ping' }), { ok: true });
+
+  expectedToken = replacement;
+  const failure = await f.api('servers/encrypted/refresh', 'POST', undefined, 502);
+  assert.equal(failure.error.includes(token), false);
+  assert.equal(JSON.stringify(await f.get()).includes(token), false);
+  const rotated = await f.api('servers/encrypted', 'PUT', { ...source, bearerToken: replacement });
+  assert.equal(rotated.permissions_reset, true);
+  assert.deepEqual((await f.get()).servers[0].allowlist, []);
+  await f.api('servers/encrypted/refresh', 'POST');
+
+  const switched = await f.api('servers/encrypted', 'PUT', { ...source, bearerToken: reference });
+  assert.equal(switched.permissions_reset, true);
+  const referenced = (await f.api('backup', 'GET')).servers[0];
+  assert.equal(referenced.bearerEnv, env);
+  assert.equal(referenced.privateBearerToken, undefined);
+  await f.api('servers/encrypted/refresh', 'POST');
+});
+
+test('legacy HTTP+SSE upstream uses encrypted bearer auth and forwards approved tool calls', async t => {
   const fixtureState = await fixture(t);
   const gateway = await fixtureState.bridge();
-  const env = 'SHELF_TEST_SSE_BEARER';
   const secret = 'test-sse-upstream-token';
   const linkSecret = 'test-private-endpoint-path';
-  process.env[env] = secret;
-  t.after(() => delete process.env[env]);
 
   const sessions = new Map();
   const requests = new Set();
@@ -413,10 +486,10 @@ test('legacy HTTP+SSE upstream uses bearer auth and forwards approved tool calls
   assert.equal(source.privateUrl, true);
   assert.equal(source.url, '');
   assert.equal(source.privateEndpoint, undefined);
-  await fixtureState.api('servers/legacy', 'PUT', { ...source, bearerEnv: env, authMode: 'bearer' });
+  await fixtureState.api('servers/legacy', 'PUT', { ...source, bearerToken: secret, authMode: 'bearer' });
   await fixtureState.api('servers/legacy/refresh', 'POST');
   assert.equal((await data(gateway, 'search_tool', { server_id: 'legacy' })).total, 0);
-  await fixtureState.api('servers/legacy', 'PUT', { ...source, bearerEnv: env, authMode: 'bearer', allowlist: ['ping'] });
+  await fixtureState.api('servers/legacy', 'PUT', { ...source, authMode: 'bearer', allowlist: ['ping'] });
   assert.equal((await data(gateway, 'search_tool', { server_id: 'legacy' })).matches[0].tool_id, 'legacy/ping');
   assert.deepEqual(await data(gateway, 'call_tool', { tool_id: 'legacy/ping' }), { via: 'sse' });
   assert.deepEqual([...requests].sort(), ['GET', 'POST']);

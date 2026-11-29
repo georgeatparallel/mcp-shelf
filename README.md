@@ -67,7 +67,9 @@ Open the [local workbench](http://127.0.0.1:8787) and set up your first connecti
 
 An upstream URL can include public query options such as `?bouquet=ptc`. Configure credentials separately under **Authentication**. Changing the query string resets tool approvals for that connection.
 
-Keep **Encrypt remote URLs** selected when importing a hosted endpoint whose URL is itself a credential. Shelf saves an encrypted value and keeps the key in the instance's data directory. Re-enter protected URLs after restoring a Shelf JSON backup on another instance.
+Choose **Bearer token** under **Authentication** to paste an upstream token for encrypted storage or enter a reference such as `${MY_MCP_TOKEN}` to use an environment variable from the Shelf server process.
+
+Keep **Encrypt remote URLs** selected when importing a hosted endpoint whose URL is itself a credential. Shelf keeps the encryption key in the instance's data directory. Re-enter protected URLs and pasted tokens after restoring a Shelf JSON backup on another instance.
 
 Optional global CLI link:
 
@@ -128,9 +130,9 @@ The web workbench ships with built-in, zero-dependency i18n (**English** default
 
 ## Security Boundaries
 
-- Shelf stores local configuration at `~/.config/mcp-shelf/config.json` (mode `0600`). Environment credentials are referenced by name through `envKeys` and `bearerEnv`, private endpoint URLs are encrypted, and OAuth tokens are stored separately from configuration backups.
+- Shelf stores local configuration at `~/.config/mcp-shelf/config.json` (mode `0600`). Environment credentials are referenced by name through `envKeys` and `bearerEnv`. Private endpoint URLs and pasted Bearer tokens are encrypted. Shelf stores OAuth tokens separately from configuration backups.
 - Local mode binds strictly to `127.0.0.1` with `Host`, `Origin`, `Sec-Fetch-Site`, and CSRF checks.
-- Newly discovered tools are blocked by default; changing upstream command, URL, or credential env names automatically resets approvals.
+- Newly discovered tools are blocked by default. Changing an upstream command, URL, or credential setting automatically resets approvals.
 - Request body limit 1 MiB, upstream output limit 512 KB, discovery timeout 12s, tool call timeout 30s, no automatic write retries.
 
 ## Testing

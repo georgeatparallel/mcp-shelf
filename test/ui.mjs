@@ -172,10 +172,22 @@ try {
   const queryUrl = 'http://127.0.0.1:9/mcp?bouquet=ptc';
   await d.getByLabel('Streamable HTTP URL').fill(queryUrl);
   await d.getByText('Use public query options only. Set credentials under Authentication.').waitFor();
+  await d.getByLabel('Authentication').selectOption({ label: 'Bearer token' });
+  const tokenField = d.getByLabel('Bearer token', { exact: true });
+  await d.getByText(/\$\{MY_MCP_TOKEN\}/).waitFor();
+  assert.equal(await tokenField.getAttribute('type'), 'password');
+  const token = 'ui-fixture-bearer-token';
+  await tokenField.fill(token);
   await d.getByLabel('Enable connection').uncheck();
   await d.getByRole('button', { name: 'Save Connection' }).click();
   await p.getByText('Test Server', { exact: true }).waitFor();
   assert.equal(await p.getByText('Disabled', { exact: true }).count(), 1);
+  const httpRow = p.locator('.row').filter({ has: p.getByRole('heading', { name: 'Test Server', exact: true }) });
+  await httpRow.getByRole('button', { name: 'Edit', exact: true }).click();
+  assert.equal(await tokenField.inputValue(), '');
+  await d.getByText('Leave blank to keep the saved token.').waitFor();
+  await d.getByRole('button', { name: 'Save Connection' }).click();
+  await d.waitFor({ state: 'hidden' });
 
   await p.getByRole('button', { name: 'Import JSON', exact: true }).click();
   const importDialog = p.getByRole('dialog', { name: 'Import MCP Server JSON' });
@@ -211,6 +223,8 @@ try {
   assert.equal(backup.format, 'mcp-shelf-backup');
   assert.equal(backup.servers.find(s => s.id === 'sleeping-http').label, 'Test Server');
   assert.equal(backup.servers.find(s => s.id === 'sleeping-http').url, queryUrl);
+  assert.match(backup.servers.find(s => s.id === 'sleeping-http').privateBearerToken, /^v1\./);
+  assert.equal(JSON.stringify(backup).includes(token), false);
 
   await p.getByRole('button', { name: 'Restore Backup', exact: true }).click();
   const restore = p.getByRole('dialog');
