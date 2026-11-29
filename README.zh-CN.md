@@ -10,6 +10,9 @@
 
 MCP Shelf 是一个轻量、零构建的 MCP 网关与可视化工作台，可在本机运行或远程自部署。Codex、Claude Code、Google Antigravity 等客户端各自只需注册一个 `mcp-shelf` 服务，即可共享上游配置，并按需获取工具的 JSON Schema。
 
+> [!TIP]
+> **AI Agent 请从这里开始。** 工作台里的每个操作都有对应的 `mcp-shelf` 命令，并支持 `--json` 输出：部署、添加连接、授权工具、配置权限视角、接入客户端、导出与导入。运行 `mcp-shelf help --json` 获取机器可读的命令清单，或直接跳到 [面向 AI Agent 的 CLI](#面向-ai-agent-的-cli)。
+
 ![MCP Shelf 工具目录](docs/catalog.png)
 
 ## 为什么选择 MCP Shelf？
@@ -20,6 +23,7 @@ MCP Shelf 是一个轻量、零构建的 MCP 网关与可视化工作台，可�
 | 上下文 Token 膨胀 | 上百个工具的完整 Schema 全部塞进首屏 | **动态精简服务摘要 + 按需搜索**：首屏只暴露 3 个元工具与一行式服务清单 |
 | 模型“盲目”不知有哪些工具 | 纯搜索网关需要用户手动提醒 | **自动注入服务摘要**（MCP `instructions` + 元工具描述），开局即感知能力边界 |
 | 工具权限与安全 | 上游全量开放，难审计 | **默认禁止、逐个/批量白名单**，Ajv 参数强校验、调用记录与在线试调 |
+| 自动化 | 逐个客户端手动点设置 | **AI 原生 CLI**：Agent 在终端里即可完成部署、配置、授权与备份 |
 
 ## 系统架构
 
@@ -69,12 +73,12 @@ npm start
 
 在「认证方式」中选择 **Bearer Token** 后，可以直接粘贴上游 Token 加密保存，也可以输入 `${MY_MCP_TOKEN}` 引用 Shelf 服务进程里的环境变量。
 
-也可以全局链接为命令行工具：
+把 CLI 加入 `PATH` 后，人和 AI Agent 都可以在终端管理 Shelf（详见 [面向 AI Agent 的 CLI](#面向-ai-agent-的-cli)）：
 
 ```sh
 npm link
-mcp-shelf          # 正式启动
-mcp-shelf config   # 打印本机配置文件路径
+mcp-shelf start    # 在后台启动本机网关
+mcp-shelf help     # 查看全部命令；加 --json 输出机器可读清单
 ```
 
 如默认端口 `8787` 被占用，可通过环境变量指定端口或配置目录：
@@ -120,6 +124,92 @@ mcp.example.com {
 - OAuth 授权页会显示授权码的回调地址，对非本机地址给出警告，并要求明确选择访问范围。
 - 部署在反向代理后时，请设置 `MCP_SHELF_TRUST_PROXY=true`（自带的 `docker-compose.yml` 已设置），这样速率限制才会按客户端计算并能识别 HTTPS。仅当端口只能经由代理访问时才开启。
 
+## 面向 AI Agent 的 CLI
+
+MCP Shelf 自带完整 CLI：人在工作台能做的事，Agent 都可以在终端完成。管理命令调用的是与工作台相同的 REST API，工具定义锁定、漂移保护和 `tools/list_changed` 通知的行为完全一致。
+
+```sh
+npm link                      # 在仓库目录执行一次，把 `mcp-shelf` 加入 PATH
+node src/main.mjs <command>   # 或不链接，直接在仓库内运行
+```
+
+**Agent 使用约定**
+
+| 约定 | 行为 |
+|---|---|
+| 发现命令 | `mcp-shelf help --json` 列出所有命令、选项、环境变量和退出码；`mcp-shelf help <命令>` 附带示例。 |
+| 输出 | 默认输出便于阅读的文本；任意命令加 `--json` 输出结构化结果。`--json` 模式下错误也写到 stdout：`{"error":{"message","exitCode","hint"}}`。 |
+| 退出码 | `0` 成功 · `1` 操作失败 · `2` 用法错误 · `3` 网关不可达 · `4` 需要登录 |
+| 下一步提示 | 修改状态的命令会给出后续命令（JSON 中为 `next`），例如还有哪些工具待授权。 |
+| 安全 | 删除、轮换和恢复必须加 `--yes`。新发现的上游工具在 `tool approve` 之前保持禁止。 |
+| 凭据 | 密码和令牌只从 stdin、文件或环境变量读取，不接受命令行参数值。`connect` 默认隐藏令牌，加 `--show-token` 才显示。 |
+| 目标网关 | 依次为 `--gateway <URL>`、`MCP_SHELF_URL`、`login` 保存的默认地址、`http://127.0.0.1:$MCP_SHELF_PORT`。 |
+
+**常用流程**
+
+```sh
+# 本机运行
+mcp-shelf start                                   # 后台启动，等待 /healthz 就绪
+mcp-shelf status
+
+# 添加上游 MCP（新工具默认禁止）
+mcp-shelf templates
+mcp-shelf server add --template exa
+mcp-shelf server add context7 --command npx -- -y @upstash/context7-mcp
+mcp-shelf server add linear --url https://mcp.linear.app/mcp --auth oauth
+mcp-shelf server oauth linear --open --wait
+printf %s "$TOKEN" | mcp-shelf server add acme --url https://mcp.acme.dev/mcp --bearer-token-stdin
+printf %s "$SECRET_URL" | mcp-shelf server add hosted --url-stdin   # URL 自带密钥时从 stdin 读取并加密保存
+
+# 控制权限
+mcp-shelf tool list --state pending
+mcp-shelf tool approve --server context7 --all
+mcp-shelf tool approve --server linear --read-only    # 只授权标注 readOnlyHint 的工具
+mcp-shelf tool approve exa/web_search_exa
+mcp-shelf tool revoke linear/delete_issue
+mcp-shelf tool get context7/resolve-library-id         # 调用前先看 inputSchema
+mcp-shelf tool call context7/resolve-library-id --args '{"libraryName":"react"}'
+
+# 权限视角：每台机器或每个项目一个独立地址和令牌
+mcp-shelf profile add laptop --server exa --server context7
+mcp-shelf profile update laptop --add-server linear
+mcp-shelf connect --profile laptop --show-token --json
+
+# 导出、导入、恢复
+mcp-shelf export -o shelf-backup.json
+mcp-shelf import ~/.cursor/mcp.json --refresh     # 从 mcpServers 配置追加连接
+mcp-shelf restore shelf-backup.json --yes         # 用备份替换全部配置
+
+# 健康检查
+mcp-shelf doctor                                  # 每个问题都附带修复命令
+```
+
+**远程部署**
+
+```sh
+mcp-shelf deploy docker --public-url https://mcp.example.com --up   # 生成 compose、0600 的 .env 和 Caddyfile
+mcp-shelf login --gateway https://mcp.example.com --password-file mcp-shelf-deploy/.env
+mcp-shelf server list                             # 之后的命令默认指向远程网关
+docker exec mcp-shelf node src/main.mjs doctor    # 也可以在容器内运行 CLI
+```
+
+`deploy docker` 把管理密码生成到 `.env`，不会打印出来。`login` 只在 `~/.config/mcp-shelf/cli-sessions.json`（权限 `0600`）中保存签名的 24 小时会话 Cookie。设置了 `MCP_SHELF_ADMIN_PASSWORD` 时，管理命令会自动登录，且不保存任何内容。
+
+**命令一览**
+
+| 范围 | 命令 |
+|---|---|
+| 运行与部署 | `start`、`stop`、`serve`、`status`、`doctor`、`deploy docker` |
+| 远程登录 | `login`、`logout` |
+| 连接 | `server list`、`server get`、`server add`、`server update`、`server enable`、`server disable`、`server remove`、`server refresh`、`server oauth`、`server oauth-reset`、`templates` |
+| 工具 | `tool list`、`tool get`、`tool approve`、`tool revoke`、`tool reapprove`、`tool describe`、`tool call` |
+| 权限视角 | `profile list`、`profile add`、`profile update`、`profile remove`、`profile token`、`profile rotate` |
+| 接入 Agent | `connect`、`stdio`、`token show`、`token rotate` |
+| 备份 | `export`、`import`、`restore` |
+| 管理 | `settings get`、`settings set`、`meta get`、`meta set`、`meta reset`、`logs`、`logs clear`、`tasks`、`tasks cancel`、`config` |
+
+全部选项见 [docs/cli.md](docs/cli.md)。该文件由 `mcp-shelf help --markdown` 生成，内容过期时测试会失败。
+
 ## 管理台功能
 
 1. **连接管理**：管理本地 `stdio`、远程 Streamable HTTP 和旧版 HTTP+SSE 连接，支持模板、手动添加、MCP Server JSON 导入、Shelf 备份恢复及单个或批量刷新。
@@ -130,7 +220,7 @@ mcp.example.com {
 
 ## 备份与恢复
 
-在 **连接管理** 下载 Shelf 备份，保存连接、工具授权、设置、描述和权限视角。恢复会用 Shelf 备份替换当前配置。同 ID 的权限视角沿用本机令牌。环境变量值、网关令牌和 OAuth 凭据由当前实例单独保存。
+在 **连接管理** 下载 Shelf 备份，保存连接、工具授权、设置、描述和权限视角。恢复会用 Shelf 备份替换当前配置。同 ID 的权限视角沿用本机令牌。环境变量值、网关令牌和 OAuth 凭据由当前实例单独保存。命令行可用 `mcp-shelf export -o shelf-backup.json` 导出，用 `mcp-shelf restore shelf-backup.json --yes` 恢复。
 
 ## 权限视角与升级
 
@@ -157,7 +247,7 @@ mcp.example.com {
 ## 开发与测试
 
 ```sh
-npm test                          # 全部协议、权限、备份恢复、搜索与安全集成测试
+npm test                          # 全部协议、权限、备份恢复、搜索、安全与 CLI 集成测试
 npm run test:ui                   # Playwright 浏览器 E2E（自动探测本机 Chrome/Chromium）
 node test/codex.mjs --roundtrip   # Codex CLI 真实发现与工具调用往返（无需 API Key）
 node test/grok.mjs                # Grok Build CLI 注册与 doctor 健康检查（需已安装 grok）

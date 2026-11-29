@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.9.0] - 2026-11-29
+
+### AI-native CLI
+
+- Add a full `mcp-shelf` CLI that covers every workbench action: `start`/`stop`/`status`/`doctor`, `deploy docker`, `login`/`logout`, `server` (add, update, enable, disable, remove, refresh, OAuth), `templates`, `tool` (list, get, approve, revoke, reapprove, describe, call), `profile` (add, update, remove, token, rotate), `connect`, `token`, `export`/`import`/`restore`, `settings`, `meta`, `logs` and `tasks`.
+- Admin commands use the workbench REST API, so approval locks, drift protection, cache invalidation and `tools/list_changed` notifications behave the same as in the UI.
+- Every command supports `--json`. Errors in JSON mode use one envelope, and exit codes distinguish failures (1), usage errors (2), an unreachable gateway (3) and missing sign-in (4).
+- `mcp-shelf help --json` prints a machine-readable manifest, and `docs/cli.md` is generated from the same command table. Tests fail if the reference falls out of date.
+- Destructive commands require `--yes`. Passwords and tokens are read from stdin, files or environment variables, never from flag values. `connect` redacts tokens unless `--show-token`.
+- `deploy docker` writes a remote-mode Compose bundle with a generated admin password in a `0600` `.env` and never prints it. `login` keeps only the signed session cookie in `cli-sessions.json` (`0600`) and revokes it on `logout`.
+- `start` runs the gateway in the background with a pid file and log in the data directory. Running `mcp-shelf` with no command still starts the gateway in the foreground.
+
 ## [0.8.17] - 2026-11-29
 
 ### Security

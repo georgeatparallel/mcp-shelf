@@ -16,7 +16,9 @@ npm run demo
 
 ```text
 src/
-  main.mjs      # CLI entry (serve / demo / stdio / config) & public exports
+  main.mjs      # Process entry & public exports; delegates to cli.mjs
+  cli.mjs       # AI-native CLI: one command table drives parsing, help, `help --json` and docs/cli.md
+  admin_client.mjs # Admin REST client for the CLI (target resolution, remote sign-in, CSRF)
   server.mjs    # HTTP gateway, local/remote auth, admin API, /mcp (Streamable HTTP + list_changed stream)
   catalog.mjs   # Upstream pool, 60s cache, search, Ajv validation, logs & events
   config.mjs    # 0600 atomic config storage, validation, JSON/TOML importer
@@ -29,6 +31,7 @@ ui/
   icon.svg      # App icon
 test/
   gateway.test.mjs  # Core protocol, allowlist, remote auth & security tests
+  cli.test.mjs      # CLI end-to-end against local & remote gateways; docs/cli.md freshness
   ui.mjs            # Playwright E2E (desktop/mobile, i18n, playground, live MCP)
   grok.mjs          # Grok Build CLI registration & doctor test
   codex.mjs         # Codex CLI discovery & --roundtrip test

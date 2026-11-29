@@ -11,6 +11,9 @@
 
 MCP Shelf is a lightweight, zero-build Model Context Protocol (MCP) gateway and web workbench. Instead of duplicating upstream MCP configs across Grok Build, Codex, Claude Code, and Google Antigravity — or bloating every session with dozens of massive JSON tool schemas — each client registers **only MCP Shelf**.
 
+> [!TIP]
+> **AI agents start here.** Every workbench action is also a `mcp-shelf` CLI command with `--json` output: deploy, add connections, approve tools, scope access profiles, connect clients, export and import. Run `mcp-shelf help --json` for the machine-readable manifest, or jump to [CLI for AI agents](#cli-for-ai-agents).
+
 ![MCP Shelf Tool Catalog](docs/catalog.png)
 
 ## Why MCP Shelf?
@@ -22,6 +25,7 @@ MCP Shelf is a lightweight, zero-build Model Context Protocol (MCP) gateway and 
 | "Blind" search gateways | Models don't know which servers exist unless prompted | **Auto-injected server summary** in MCP `initialize.instructions` and meta-tool descriptions |
 | Security & governance | Upstream tools exposed all-or-nothing | **Deny-by-default allowlist**, Ajv schema validation, live playground, and activity log |
 | Cross-device access | Tied to one machine | **Local & Remote modes** — run on loopback or deploy via Docker behind Caddy / NPM |
+| Automation | Click through every client's settings by hand | **AI-native CLI** — agents deploy, configure, approve and back up Shelf from a shell |
 
 ## Architecture
 
@@ -71,12 +75,12 @@ Choose **Bearer token** under **Authentication** to paste an upstream token for 
 
 Keep **Encrypt remote URLs** selected when importing a hosted endpoint whose URL is itself a credential. Shelf keeps the encryption key in the instance's data directory. Re-enter protected URLs and pasted tokens after restoring a Shelf JSON backup on another instance.
 
-Optional global CLI link:
+Put the CLI on your `PATH` to manage Shelf from a terminal or an AI agent (see [CLI for AI agents](#cli-for-ai-agents)):
 
 ```sh
 npm link
-mcp-shelf          # Start local gateway
-mcp-shelf config   # Print local config.json path
+mcp-shelf start    # Start the local gateway in the background
+mcp-shelf help     # Every command; add --json for a machine-readable manifest
 ```
 
 Custom port or config directory:
@@ -112,9 +116,95 @@ See [deploy/Caddyfile.example](deploy/Caddyfile.example) for a 5-line automatic 
 - The OAuth consent page shows where the authorization code will be sent, warns about non-local redirect addresses, and requires an explicit access scope.
 - Behind a reverse proxy, set `MCP_SHELF_TRUST_PROXY=true` (the bundled `docker-compose.yml` does) so rate limits apply per client and HTTPS is detected. Only enable it when the port is reachable exclusively through the proxy.
 
+## CLI for AI agents
+
+MCP Shelf ships a first-class CLI, so anything a person can do in the workbench an agent can do from a shell. Admin commands call the same REST API as the workbench, which keeps approval locks, drift protection and `tools/list_changed` notifications identical.
+
+```sh
+npm link                      # once, from the repo: puts `mcp-shelf` on PATH
+node src/main.mjs <command>   # or run it in place without linking
+```
+
+**Contract for agents**
+
+| Rule | Behavior |
+|---|---|
+| Discover | `mcp-shelf help --json` lists every command, option, environment variable and exit code. `mcp-shelf help <command>` adds examples. |
+| Output | Human-readable text by default. Add `--json` to any command for structured stdout. In `--json` mode, errors are printed to stdout as `{"error":{"message","exitCode","hint"}}`. |
+| Exit codes | `0` ok · `1` failed · `2` usage error · `3` gateway unreachable · `4` sign-in required |
+| Next steps | Commands that change state print the follow-up command (`next` in JSON), e.g. which tools still need approval. |
+| Safety | Removing, rotating and restoring require `--yes`. Newly discovered upstream tools stay denied until `tool approve`. |
+| Secrets | Passwords and tokens are read from stdin, files or environment variables, never from flag values. `connect` redacts the token unless `--show-token`. |
+| Target | `--gateway <URL>`, then `MCP_SHELF_URL`, then the `login` default, then `http://127.0.0.1:$MCP_SHELF_PORT`. |
+
+**Playbook**
+
+```sh
+# Run locally
+mcp-shelf start                                   # background gateway; waits for /healthz
+mcp-shelf status
+
+# Add upstream MCP servers (their tools start denied)
+mcp-shelf templates
+mcp-shelf server add --template exa
+mcp-shelf server add context7 --command npx -- -y @upstash/context7-mcp
+mcp-shelf server add linear --url https://mcp.linear.app/mcp --auth oauth
+mcp-shelf server oauth linear --open --wait
+printf %s "$TOKEN" | mcp-shelf server add acme --url https://mcp.acme.dev/mcp --bearer-token-stdin
+printf %s "$SECRET_URL" | mcp-shelf server add hosted --url-stdin   # URL with an embedded key, stored encrypted
+
+# Control permissions
+mcp-shelf tool list --state pending
+mcp-shelf tool approve --server context7 --all
+mcp-shelf tool approve --server linear --read-only    # only tools annotated readOnlyHint
+mcp-shelf tool approve exa/web_search_exa
+mcp-shelf tool revoke linear/delete_issue
+mcp-shelf tool get context7/resolve-library-id         # read the inputSchema before calling
+mcp-shelf tool call context7/resolve-library-id --args '{"libraryName":"react"}'
+
+# Access profiles: a scoped endpoint and token per machine or project
+mcp-shelf profile add laptop --server exa --server context7
+mcp-shelf profile update laptop --add-server linear
+mcp-shelf connect --profile laptop --show-token --json
+
+# Export, import, restore
+mcp-shelf export -o shelf-backup.json
+mcp-shelf import ~/.cursor/mcp.json --refresh     # add connections from an mcpServers file
+mcp-shelf restore shelf-backup.json --yes         # replace the whole configuration
+
+# Health
+mcp-shelf doctor                                  # every problem comes with a fix command
+```
+
+**Remote deployment**
+
+```sh
+mcp-shelf deploy docker --public-url https://mcp.example.com --up   # compose file, 0600 .env, Caddyfile
+mcp-shelf login --gateway https://mcp.example.com --password-file mcp-shelf-deploy/.env
+mcp-shelf server list                             # now targets the remote gateway
+docker exec mcp-shelf node src/main.mjs doctor    # or run the CLI inside the container
+```
+
+`deploy docker` generates the admin password into `.env` and never prints it. `login` stores only the signed 24-hour session cookie in `~/.config/mcp-shelf/cli-sessions.json` (mode `0600`). When `MCP_SHELF_ADMIN_PASSWORD` is set, admin commands sign in on their own without saving anything.
+
+**Command map**
+
+| Area | Commands |
+|---|---|
+| Run & deploy | `start`, `stop`, `serve`, `status`, `doctor`, `deploy docker` |
+| Remote sign-in | `login`, `logout` |
+| Connections | `server list`, `server get`, `server add`, `server update`, `server enable`, `server disable`, `server remove`, `server refresh`, `server oauth`, `server oauth-reset`, `templates` |
+| Tools | `tool list`, `tool get`, `tool approve`, `tool revoke`, `tool reapprove`, `tool describe`, `tool call` |
+| Access profiles | `profile list`, `profile add`, `profile update`, `profile remove`, `profile token`, `profile rotate` |
+| Connect agents | `connect`, `stdio`, `token show`, `token rotate` |
+| Backup | `export`, `import`, `restore` |
+| Admin | `settings get`, `settings set`, `meta get`, `meta set`, `meta reset`, `logs`, `logs clear`, `tasks`, `tasks cancel`, `config` |
+
+Full reference with every option: [docs/cli.md](docs/cli.md). It is generated by `mcp-shelf help --markdown`, and the test suite fails if it falls out of date.
+
 ## Backup and restore
 
-Use **Download Backup** in **Connections** to save Shelf connections, tool approvals, settings, descriptions and access profiles. **Restore Backup** replaces the configuration from a supported Shelf backup. Existing profiles with the same ID keep their token. Configure environment variables and authorize new connections separately. Gateway tokens and OAuth credentials are stored outside the downloaded backup.
+Use **Download Backup** in **Connections** to save Shelf connections, tool approvals, settings, descriptions and access profiles. **Restore Backup** replaces the configuration from a supported Shelf backup. Existing profiles with the same ID keep their token. Configure environment variables and authorize new connections separately. Gateway tokens and OAuth credentials are stored outside the downloaded backup. From a shell, use `mcp-shelf export -o shelf-backup.json` and `mcp-shelf restore shelf-backup.json --yes`.
 
 ## Access profiles and upgrades
 
@@ -142,7 +232,7 @@ The web workbench ships with built-in, zero-dependency i18n (**English** default
 ## Testing
 
 ```sh
-npm test                          # Protocol, allowlist, backup/restore, remote auth & security tests
+npm test                          # Protocol, allowlist, backup/restore, remote auth, security & CLI tests
 npm run test:ui                   # Playwright E2E (desktop/mobile, i18n, playground, live MCP)
 node test/codex.mjs --roundtrip   # Codex CLI discovery & tool call roundtrip
 node test/grok.mjs                # Grok Build CLI registration & doctor check
