@@ -5,6 +5,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { addAbortListener } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   CallToolRequestSchema,
   CancelTaskRequestSchema,
@@ -181,6 +182,7 @@ const profileAllows = (profile, sid) =>
 const SENSITIVE_KEY = /token|secret|password|passwd|api[_-]?key|authorization|cookie|credential/i;
 const SEARCH_SCHEMA_BUDGET = 16_384;
 const BACKOFF_STEPS_MS = [30_000, 60_000, 120_000, 300_000];
+const STARTUP_RETRY_DELAYS_MS = [5_000, 15_000, 30_000];
 
 function redactValue(val, depth = 0) {
   if (depth > 5) return '[…]';
@@ -212,6 +214,7 @@ export class Catalog {
     this.cfg = cfg;
     this.oauthStore = oauthStore;
     this.states = new Map();
+    this.startupDiscovery = new Map();
     this.calls = 0;
     this.logs = [];
     this.logSeq = 0;
@@ -371,6 +374,7 @@ export class Catalog {
   }
 
   invalidate(id) {
+    this.startupDiscovery.get(id)?.abort();
     const r = this.states.get(id);
     this.states.delete(id);
     if (r) {
@@ -381,6 +385,7 @@ export class Catalog {
 
   async close() {
     clearInterval(this.reaper);
+    for (const controller of this.startupDiscovery.values()) controller.abort();
     await Promise.all(
       [...this.states.values()].map((r) => {
         r.invalid = true;
@@ -388,6 +393,32 @@ export class Catalog {
       })
     );
     this.states.clear();
+  }
+
+  get startupDiscoveryPending() {
+    return this.startupDiscovery.size > 0;
+  }
+
+  startApprovedDiscovery() {
+    const connections = this.cfg.get().servers.filter((s) => s.enabled && s.allowlist.length);
+    for (const connection of connections) {
+      const controller = new AbortController();
+      this.startupDiscovery.set(connection.id, controller);
+      void this.discoverAtStartup(connection, controller.signal)
+        .catch(() => {})
+        .finally(() => this.startupDiscovery.delete(connection.id));
+    }
+  }
+
+  async discoverAtStartup(connection, signal) {
+    let result = await this.refresh(connection);
+    for (const wait of STARTUP_RETRY_DELAYS_MS) {
+      if (result.status !== 'error' || signal.aborted) return;
+      await delay(wait, undefined, { signal, ref: false });
+      const current = this.cfg.get().servers.find((s) => s.id === connection.id);
+      if (!current?.enabled || !current.allowlist.length || signal.aborted) return;
+      result = await this.refresh(current, true);
+    }
   }
 
   async refresh(s, force = false, requireClient = false) {
@@ -544,6 +575,7 @@ export class Catalog {
       r.hibernated = false;
       r.failures = 0;
       r.cooldownUntil = 0;
+      this.startupDiscovery.get(s.id)?.abort();
     } catch (err) {
       const c = r.client;
       r.client = null;

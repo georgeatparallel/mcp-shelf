@@ -217,18 +217,30 @@ test('profile scopes migrate with existing tokens and empty selections stay clos
  assert.equal(fs.readFileSync(backup, 'utf8'), original);
 });
 
-test('startup discovers approved tools without blocking admin requests', {timeout: 8_000}, async t => {
+test('startup retries approved connections and agents can reconnect on demand', {timeout: 10_000}, async t => {
  const f = await fixture(t);
  const requested = [];
  const slowStarted = Promise.withResolvers();
  const finishSlow = Promise.withResolvers();
  const upstream = http.createServer(async (req, res) => {
+  const firstRequest = !requested.includes(req.url);
   requested.push(req.url);
-  if (req.url === '/slow') {
+  if (req.url === '/slow' && firstRequest) {
    slowStarted.resolve();
    await finishSlow.promise;
   }
-  res.writeHead(503).end();
+  if (firstRequest) {
+   res.writeHead(503).end();
+   return;
+  }
+  const transport = new StreamableHTTPServerTransport({sessionIdGenerator: undefined, enableJsonResponse: true});
+  const remote = createMcp(
+   () => ({tools: [{name: 'sample', inputSchema: {type: 'object'}}]}),
+   () => ({content: [{type: 'text', text: 'Recovered'}], structuredContent: {recovered: true}})
+  );
+  res.once('close', () => void remote.close());
+  await remote.connect(transport);
+  await transport.handleRequest(req, res);
  });
  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
  t.after(() => {
@@ -240,6 +252,7 @@ test('startup discovers approved tools without blocking admin requests', {timeou
  await f.api('servers', 'POST', demoSource(['echo']), 201);
  for (const [id, enabled, allowlist] of [
   ['slow', true, ['sample']],
+  ['on-demand', true, ['sample']],
   ['unapproved', true, []],
   ['disabled', false, ['sample']]
  ]) {
@@ -248,21 +261,32 @@ test('startup discovers approved tools without blocking admin requests', {timeou
 
  await f.restart();
  await slowStarted.promise;
- const starting = await f.get();
+ const waitForState = async predicate => {
+  for (let i = 0; i < 350; i++) {
+   const state = await f.get();
+   if (predicate(state)) return state;
+   await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.fail('Catalog did not reach the expected state');
+ };
+ const starting = await waitForState(s => s.servers.find(s => s.id === 'on-demand').status === 'error');
  assert.equal(starting.startupDiscoveryPending, true);
  assert.deepEqual(starting.servers.find(s => s.id === 'slow').allowlist, ['sample']);
+
+ const agent = await f.bridge();
+ assert.deepEqual(await data(agent, 'call_tool', {tool_id: 'on-demand/sample'}), {recovered: true});
+ const callsAfterRecovery = requested.filter(url => url === '/on-demand').length;
+
  finishSlow.resolve();
- let settled;
- do {
-  settled = await f.get();
-  if (settled.startupDiscoveryPending) await new Promise(resolve => setTimeout(resolve, 20));
- } while (settled.startupDiscoveryPending);
- assert.deepEqual(requested, ['/slow']);
- const [demo, slow, unapproved, disabled] = settled.servers;
+ const settled = await waitForState(s => !s.startupDiscoveryPending);
+ assert.deepEqual([...new Set(requested)].sort(), ['/on-demand', '/slow']);
+ assert.equal(requested.filter(url => url === '/on-demand').length, callsAfterRecovery);
+ const [demo, slow, , unapproved, disabled] = settled.servers;
  assert.equal(demo.status, 'ready');
  assert.deepEqual(demo.allowlist, ['echo']);
  assert.ok(demo.tools.some(tool => tool.name === 'echo'));
- assert.equal(slow.status, 'error');
+ assert.equal(slow.status, 'ready');
+ assert.deepEqual(slow.tools.map(tool => tool.name), ['sample']);
  assert.deepEqual(slow.allowlist, ['sample']);
  assert.equal(unapproved.status, 'idle');
  assert.equal(disabled.status, 'disabled');

@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.8.13] - 2026-11-29
+
+- Retry failed startup reads of approved connections up to three times in the background, waiting 5, 15, and 30 seconds between attempts.
+- Show recovered tools in the workbench as each connection comes back, even while other connections are still retrying.
+
 ## [0.8.12] - 2026-11-29
 
 - Read the tool catalogs of enabled connections with saved approvals in the background at startup.

@@ -142,7 +142,13 @@ function syncStartupDiscovery() {
       const previous = state;
       try {
         const next = await request('state');
-        if (state === previous && !next.startupDiscoveryPending && canRefresh()) {
+        const changed = next.startupDiscoveryPending !== previous.startupDiscoveryPending ||
+          next.servers.length !== previous.servers.length ||
+          next.servers.some((s, i) => {
+            const old = previous.servers[i];
+            return s.id !== old.id || s.status !== old.status || s.tools.length !== old.tools.length;
+          });
+        if (state === previous && changed && canRefresh()) {
           state = next;
           if (view === 'tools') toolRows($('#tool-results'));
           if (view === 'sources') render();
@@ -152,7 +158,7 @@ function syncStartupDiscovery() {
       }
     }
     syncStartupDiscovery();
-  }, 1000);
+  }, 2000);
 }
 
 async function loadLogs() {
@@ -453,7 +459,8 @@ function toolRows(body) {
     const discovered = new Set(s.tools.map((tl) => tl.name));
     return count + s.allowlist.filter((name) => !discovered.has(name)).length;
   }, 0);
-  const discoveryNote = state.startupDiscoveryPending
+  const isReading = state.startupDiscoveryPending && missingApprovals > 0;
+  const discoveryNote = isReading
     ? t('tools.readingApproved')
     : allowOnly && missingApprovals
       ? t('tools.approvedUnavailable', { count: missingApprovals })
@@ -728,7 +735,7 @@ function toolRows(body) {
               detailsEl
             );
           })
-        : !state.startupDiscoveryPending ? empty(t('tools.emptyTitle'), t('tools.emptyDesc')) : null
+        : !isReading ? empty(t('tools.emptyTitle'), t('tools.emptyDesc')) : null
     )
   );
 }

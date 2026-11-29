@@ -244,7 +244,6 @@ export async function launch({
     (publicUrl || `http://127.0.0.1:${server.address().port}`) + '/api/oauth/callback'
   );
   const cat = new Catalog(cfg, oauthStore);
-  let startupDiscoveryPending = false;
   const tasks = new TaskManager();
   const csrf = token();
   const startedAt = Date.now();
@@ -676,7 +675,7 @@ export async function launch({
           publicUrl: publicUrl || '',
           remoteEndpoint,
           demo,
-          startupDiscoveryPending,
+          startupDiscoveryPending: cat.startupDiscoveryPending,
           servers: cat.snapshot(),
           profiles: (cfg.get().profiles || []).map(({ token: _tok, ...rest }) => rest),
           templates: BUILTIN_TEMPLATES,
@@ -943,13 +942,7 @@ export async function launch({
     server.listen(port, host, ok);
   });
 
-  const approvedConnections = cfg.get().servers.filter((s) => s.enabled && s.allowlist.length);
-  if (approvedConnections.length) {
-    startupDiscoveryPending = true;
-    void Promise.allSettled(approvedConnections.map((s) => cat.refresh(s))).then(() => {
-      startupDiscoveryPending = false;
-    });
-  }
+  cat.startApprovedDiscovery();
 
   const displayHost = host === '0.0.0.0' ? '127.0.0.1' : host;
   return {
