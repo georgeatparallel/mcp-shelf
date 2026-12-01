@@ -39,13 +39,45 @@ async function fixture(t){
   async restart(){await stop();app=await launch({dir,port:0});}
  };
 }
+
+test('workbench preloads its versioned modules and only caches the public versioned assets', async t => {
+ const {app} = await fixture(t);
+ const home = await fetch(app.url + '/?lang=zh-CN');
+ assert.equal(home.headers.get('cache-control'), 'no-store');
+ const html = await home.text();
+ const [, base] = html.match(/src="(\/assets\/[a-f0-9]{16})\/app\.js"/);
+ const modules = ['i18n.js', 'locales/en.js', 'locales/zh-CN.js'];
+ for (const module of modules) {
+  assert.ok(html.includes(`rel="modulepreload" href="${base}/${module}"`));
+ }
+ for (const file of ['app.js', 'style.css', 'icon.svg', ...modules]) {
+  const asset = await fetch(`${app.url}${base}/${file}`);
+  assert.equal(asset.status, 200);
+  assert.equal(asset.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+  assert.ok((await asset.arrayBuffer()).byteLength > 0);
+ }
+ const previous = await fetch(app.url + '/assets/0000000000000000/locales/zh-CN.js');
+ assert.equal(previous.status, 200);
+ assert.equal(previous.headers.get('cache-control'), 'no-store');
+ assert.equal(await previous.text(), await (await fetch(app.url + '/locales/zh-CN.js')).text());
+});
+
 test('SDK via real HTTP gateway, discover exact schema and call namespaced stdio upstream', async t=>{
  const f=await fixture(t), c=await f.bridge();
  assert.deepEqual((await c.listTools()).tools.map(t=>t.name),['list_mcps','search_tool','call_tool']);
  assert.equal(c.getServerCapabilities().tools.listChanged,true);
  assert.equal((await data(c,'list_mcps')).total,0);
  const s=demoSource([]);await f.api('servers','POST',s,201);await f.api('servers/demo/refresh','POST');
- assert.equal((await f.get()).servers[0].tools.length,2);
+ const fullState = await f.get();
+ assert.equal(fullState.servers[0].tools.length,2);
+ assert.ok(fullState.servers[0].tools.every(tool => tool.inputSchema));
+ const summaryResponse = await fetch(f.app.url + '/api/state?tools=names');
+ assert.equal(summaryResponse.headers.get('cache-control'), 'no-store');
+ assert.deepEqual(await summaryResponse.json(), {
+  ...fullState,
+  toolNamesOnly: true,
+  servers: fullState.servers.map(server => ({...server, tools: server.tools.map(({name}) => ({name}))}))
+ });
  assert.equal((await data(c,'search_tool')).total,0);
  assert.equal((await call(c,'call_tool',{tool_id:'demo/echo',arguments:{text:'no'}})).isError,true);
  await f.api('servers/demo','PUT',{...s,allowlist:['echo'],overrides:{echo:'自定义回声'}});
@@ -777,6 +809,9 @@ test('remote mode enforces admin password, HttpOnly signed session cookie, and M
  const unauth = await fetch(app.url + '/api/state');
  assert.equal(unauth.status, 401);
  assert.equal((await unauth.json()).auth_required, true);
+ const unauthSummary = await fetch(app.url + '/api/state?tools=names');
+ assert.equal(unauthSummary.status, 401);
+ assert.equal(unauthSummary.headers.get('cache-control'), 'no-store');
 
  const me0 = await (await fetch(app.url + '/api/auth/me')).json();
  assert.equal(me0.mode, 'remote');

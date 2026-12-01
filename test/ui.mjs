@@ -36,8 +36,10 @@ try {
   p.on('pageerror', (e) => errors.push(e.message));
 
   // Default locale is English
+  const summary = p.waitForResponse(app.url + '/api/state?tools=names');
   await p.goto(app.url);
   await p.getByRole('heading', { name: 'Connections', exact: true }).waitFor();
+  assert.equal((await (await summary).json()).toolNamesOnly, true);
   assert.equal(await p.title(), 'MCP Shelf · Tool Workbench');
   assert.equal(await p.locator('#mode-label').textContent(), 'Local instance');
   // Footer version comes from /api/state, not a hard-coded HTML badge.
@@ -56,6 +58,7 @@ try {
   await p.getByText('Connected', { exact: true }).waitFor();
 
   let showCached = true;
+  const summaryRoute = url => url.pathname === '/api/state' && url.searchParams.get('tools') === 'names';
   const cachedState = async route => {
     if (!showCached) return route.continue();
     const response = await route.fetch();
@@ -63,12 +66,20 @@ try {
     state.servers.find(server => server.id === 'demo').status = 'stale';
     await route.fulfill({ response, json: state });
   };
-  await p.route('**/api/state', cachedState);
+  await p.route(summaryRoute, cachedState);
   await p.reload();
   await p.getByText('Using cached tools · retrying', { exact: true }).waitFor();
   showCached = false;
   await p.getByText('Connected', { exact: true }).waitFor();
-  await p.unroute('**/api/state', cachedState);
+  await p.unroute(summaryRoute, cachedState);
+
+  // The first Tools visit replaces the summary with the complete catalog.
+  const full = p.waitForResponse(app.url + '/api/state');
+  await p.getByRole('button', { name: /Tool Catalog/ }).click();
+  await p.getByRole('heading', { name: 'demo/echo', exact: true }).waitFor();
+  const fullState = await (await full).json();
+  assert.equal(fullState.toolNamesOnly, undefined);
+  assert.ok(fullState.servers.find(server => server.id === 'demo').tools.some(tool => tool.inputSchema));
 
   // Simulate viewing the catalog while startup discovery is still completing.
   let showPending = true;
@@ -366,6 +377,15 @@ try {
   assert.equal(await p.locator('aside header small').textContent(), '工具工作台');
   assert.equal(await p.locator('#instance-tag').innerText(), '远程实例');
   assert.equal(await p.locator('#mode-label').textContent(), '远程实例');
+
+  const unlocked = p.waitForResponse(oauthApp.url + '/api/state?tools=names');
+  await p.getByLabel('管理密码').fill(adminPassword);
+  await p.getByRole('button', { name: '解锁工作台' }).click();
+  await p.getByRole('heading', { name: '连接管理', exact: true }).waitFor();
+  assert.equal((await (await unlocked).json()).toolNamesOnly, true);
+  await p.getByRole('button', { name: '接入 Agent' }).click();
+  await p.getByRole('button', { name: '退出登录' }).click();
+  await p.getByRole('heading', { name: '登录 MCP Shelf 管理台', exact: true }).waitFor();
 
   // OAuth uses a native browser form, so Chromium controls the Origin header.
   const callback = app.url + '/healthz';

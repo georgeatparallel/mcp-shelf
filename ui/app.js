@@ -76,6 +76,7 @@ const logStatuses = {
 let state;
 let logs = [];
 let view = Object.hasOwn(routeKeys, location.hash.slice(1)) ? location.hash.slice(1) : 'sources';
+let viewNavigation = 0;
 let q = '';
 let filter = '';
 let allowOnly = false;
@@ -176,10 +177,16 @@ function updateInstanceChrome() {
   }
 }
 
-async function load() {
-  state = await request('state');
+const summaryStateRoute = 'state?tools=names';
+
+function applyState(next) {
+  state = next;
   needsLogin = false;
   updateInstanceChrome();
+}
+
+async function load(route = 'state') {
+  applyState(await request(route));
 }
 
 function syncDiscovery() {
@@ -194,7 +201,7 @@ function syncDiscovery() {
     if (canRefresh()) {
       const previous = state;
       try {
-        const next = await request('state');
+        const next = await request(previous.toolNamesOnly ? summaryStateRoute : 'state');
         const changed = next.startupDiscoveryPending !== previous.startupDiscoveryPending ||
           next.servers.length !== previous.servers.length ||
           next.servers.some((s, i) => {
@@ -1781,7 +1788,18 @@ langSelect.addEventListener('change', async (e) => {
 });
 
 async function switchView(nextView, pushHash = true) {
-  if (!Object.hasOwn(routeKeys, nextView) || !state) return;
+  if (!Object.hasOwn(routeKeys, nextView) || !state || needsLogin) return;
+  const navigation = ++viewNavigation;
+  if (nextView === 'tools' && state.toolNamesOnly) {
+    try {
+      const next = await request('state');
+      if (navigation !== viewNavigation || needsLogin) return;
+      if (state.toolNamesOnly) applyState(next);
+    } catch (err) {
+      if (navigation === viewNavigation) failToast(err);
+      return;
+    }
+  }
   view = nextView;
   if (pushHash && location.hash !== '#' + view) {
     history.replaceState(null, '', '#' + view);
@@ -1805,7 +1823,7 @@ document.querySelector('nav').addEventListener('click', (e) => {
 
 window.addEventListener('hashchange', () => {
   const next = location.hash.slice(1);
-  if (Object.hasOwn(routeKeys, next) && next !== view) {
+  if (Object.hasOwn(routeKeys, next)) {
     void switchView(next, false);
   }
 });
@@ -1877,7 +1895,7 @@ async function boot() {
   langSelect.value = getLocale();
   applyStaticTranslations();
   try {
-    await load();
+    await load(view === 'tools' ? 'state' : summaryStateRoute);
     if (view === 'logs') await loadLogs();
     syncLogPolling();
     render();

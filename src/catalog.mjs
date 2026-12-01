@@ -690,7 +690,7 @@ export class Catalog {
       : row;
   }
 
-  snapshot() {
+  snapshot({ toolNamesOnly = false } = {}) {
     return this.cfg.get().servers.map((s) => {
       const r = this.states.get(s.id);
       const { privateEndpoint, privateBearerToken, ...connection } = s;
@@ -702,7 +702,7 @@ export class Catalog {
         error: s.enabled ? r?.error || null : null,
         oauthStatus: s.authMode === 'oauth' ? this.oauthStore?.getStatus(s.id) || 'required' : null,
         missingEnvKeys: missingEnvKeysFor(s),
-        tools: r?.tools.map((t) => this.view(s, t, true)) || []
+        tools: r?.tools.map((t) => (toolNamesOnly ? { name: t.name } : this.view(s, t, true))) || []
       };
     });
   }

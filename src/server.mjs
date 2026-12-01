@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { createHmac, scrypt, scryptSync } from 'node:crypto';
+import { createHash, createHmac, scrypt, scryptSync } from 'node:crypto';
 import { promisify } from 'node:util';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 
@@ -84,7 +84,6 @@ async function readBody(req, limit = 1_048_576) {
 }
 
 const assetDefs = {
-  '/': ['index.html', 'text/html'],
   '/style.css': ['style.css', 'text/css'],
   '/app.js': ['app.js', 'text/javascript'],
   '/i18n.js': ['i18n.js', 'text/javascript'],
@@ -110,6 +109,15 @@ if (fs.existsSync(localesDir)) {
     }
   }
 }
+
+// Keep the module graph under one content-derived URL so relative imports share its revision.
+const assetHash = createHash('sha256');
+for (const [route, { bytes }] of assetCache) {
+  assetHash.update(route).update('\0').update(bytes).update('\0');
+}
+const assetRevision = assetHash.digest('hex').slice(0, 16);
+const indexHtml = fs.readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8')
+  .replaceAll('__ASSET_BASE__', '/assets/' + assetRevision);
 
 const SESSION_COOKIE = 'mcp_shelf_session';
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
@@ -503,7 +511,8 @@ export async function launch({
 
     try {
       if (!req.url.startsWith('/') || req.url.startsWith('//')) throw fail('Invalid URL.');
-      const route = new URL(req.url, 'http://' + h).pathname;
+      const url = new URL(req.url, 'http://' + h);
+      const route = url.pathname;
       const method = req.method;
 
       // OAuth 2.1 callback endpoint (invoked by browser redirect from upstream auth server)
@@ -649,11 +658,21 @@ export async function launch({
         });
       }
 
-      // Static UI assets (served from memory cache)
-      if (method === 'GET' && assetCache.has(route)) {
-        const asset = assetCache.get(route);
-        res.writeHead(200, { 'Content-Type': asset.type });
-        return res.end(asset.bytes);
+      if (method === 'GET') {
+        if (route === '/') {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          return res.end(indexHtml);
+        }
+        const versioned = /^\/assets\/([a-f0-9]{16})(\/.+)$/.exec(route);
+        const asset = assetCache.get(versioned ? versioned[2] : route);
+        if (asset) {
+          // Open tabs can still load assets after an upgrade. Only the current revision is cacheable.
+          if (versioned?.[1] === assetRevision) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+          res.writeHead(200, { 'Content-Type': asset.type });
+          return res.end(asset.bytes);
+        }
       }
 
       if (!route.startsWith('/api/')) return json(404, { error: 'Not found.' });
@@ -702,6 +721,7 @@ export async function launch({
       }
 
       if (method === 'GET' && route === '/api/state') {
+        const toolNamesOnly = url.searchParams.get('tools') === 'names';
         const remoteEndpoint = publicUrl
           ? publicUrl + '/mcp'
           : (isHttpsReq(req) ? 'https://' : 'http://') + h + '/mcp';
@@ -713,7 +733,8 @@ export async function launch({
           remoteEndpoint,
           demo,
           startupDiscoveryPending: cat.startupDiscoveryPending,
-          servers: cat.snapshot(),
+          ...(toolNamesOnly ? { toolNamesOnly: true } : {}),
+          servers: cat.snapshot({ toolNamesOnly }),
           profiles: (cfg.get().profiles || []).map(({ token: _tok, ...rest }) => rest),
           templates: BUILTIN_TEMPLATES,
           version: APP_VERSION,

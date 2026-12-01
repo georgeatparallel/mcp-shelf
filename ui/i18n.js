@@ -44,7 +44,7 @@ export async function setLocale(code, persist = true) {
   const next = normalizeLocale(code);
   if (!loaded.has(next)) {
     try {
-      const mod = await import(`/locales/${next}.js`);
+      const mod = await import(`./locales/${next}.js`);
       loaded.set(next, mod.default || {});
     } catch {
       return current;
