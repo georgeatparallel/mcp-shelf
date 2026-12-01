@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.9.2] - 2026-12-02
+
+- Load workbench scripts and translations in parallel and let browsers reuse content-versioned static assets across visits.
+- Open the workbench with connection status and tool names, then fetch full tool definitions when the Tool Catalog needs them. Existing admin API requests still return the full catalog by default.
+
 ## [0.9.1] - 2026-11-29
 
 - Upgrade the Docker runtime image from `node:22-slim` to `node:24-slim` and tighten `.dockerignore`.
