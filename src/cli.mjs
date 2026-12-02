@@ -119,7 +119,7 @@ const yesNo = (b) => (b ? 'yes' : 'no');
 // Domain helpers (shape of /api/state)
 // ---------------------------------------------------------------------------
 
-const RUNTIME_FIELDS = ['tools', 'status', 'error', 'missingEnvKeys', 'oauthStatus', 'bearerTokenStored'];
+const RUNTIME_FIELDS = ['tools', 'status', 'error', 'missingEnvKeys', 'oauthStatus', 'bearerTokenStored', 'headerFields'];
 
 /** The editable part of a connection snapshot, as the workbench sends it back on save. */
 function editable(s) {
@@ -164,6 +164,8 @@ function serverSummary(s) {
     error: s.error || null,
     authMode: s.transport === 'stdio' ? 'none' : s.authMode,
     ...(s.bearerTokenStored ? { bearerTokenStored: true } : {}),
+    ...(s.headerFields ? { headerFields: s.headerFields } : {}),
+    ...(s.toolTimeoutSeconds ? { toolTimeoutSeconds: s.toolTimeoutSeconds } : {}),
     ...(s.privateUrl ? { privateUrl: true } : {}),
     oauthStatus: s.oauthStatus || null,
     missingEnvKeys: s.missingEnvKeys || [],
@@ -175,6 +177,7 @@ function serverNotes(sum) {
   const notes = [];
   if (sum.authMode === 'oauth' && sum.oauthStatus !== 'connected') notes.push('oauth sign-in required');
   if (sum.missingEnvKeys.length) notes.push('missing env: ' + sum.missingEnvKeys.join(','));
+  if (Object.values(sum.headerFields ?? {}).includes(false)) notes.push('custom header value required');
   if (sum.tools.drifted) notes.push(`${sum.tools.drifted} drifted`);
   if (sum.error) notes.push(truncate(sum.error, 60));
   return notes.join('; ');
@@ -345,6 +348,8 @@ const CONNECTION_OPTIONS = {
   auth: { type: 'string', value: 'none|bearer|oauth', desc: 'Upstream authentication for http/sse.' },
   'bearer-env': { type: 'string', value: 'NAME', desc: 'Send `Authorization: Bearer $NAME`, read from the Shelf server environment.' },
   'bearer-token-stdin': { type: 'boolean', desc: 'Read a Bearer token from stdin and store it encrypted.' },
+  'headers-file': { type: 'string', value: 'PATH', desc: 'Streamable HTTP headers as a JSON object, or - for stdin. Values are stored encrypted. Use null to keep a saved value or leave it pending, and {} to clear all headers.' },
+  'tool-timeout': { type: 'string', value: 'SECONDS', desc: 'Remote tool call timeout, 30 to 120 seconds (default 30).' },
   data: { type: 'string', value: 'JSON', desc: 'Raw connection fields as JSON (merged first; flags win).' },
   file: { type: 'string', value: 'PATH', desc: 'Raw connection fields from a JSON file, or - for stdin.' }
 };
@@ -362,6 +367,13 @@ async function connectionPayload(ctx, base = {}, { creating = false } = {}) {
     throw usageError('--url-stdin cannot be combined with --url, --plain-url, --file - or --bearer-token-stdin.', 'Use --bearer-env for the token when the URL comes from stdin.');
   }
   if (v['bearer-token-stdin'] && v.file === '-') throw usageError('--bearer-token-stdin cannot be combined with --file -.');
+  if (v['headers-file'] === '-' && (v.file === '-' || v['url-stdin'] || v['bearer-token-stdin'])) {
+    throw usageError('--headers-file - needs exclusive access to stdin.');
+  }
+  if (v['headers-file']) out.headers = await readJsonInput(v['headers-file']);
+  if (v['tool-timeout'] !== undefined) {
+    out.toolTimeoutSeconds = parseIntArg(v['tool-timeout'], '--tool-timeout', 30, 120);
+  }
   const url = v['url-stdin'] ? (await readStdin()).trim() : v.url;
   for (const k of ['label', 'description', 'cwd', 'command']) if (v[k] !== undefined) out[k] = v[k];
   if (url !== undefined) out.url = url;
@@ -437,6 +449,8 @@ function describeServer(sum, tools) {
     `  transport: ${sum.transport}   enabled: ${yesNo(sum.enabled)}   status: ${sum.status}`,
     `  endpoint:  ${sum.endpoint}`,
     sum.transport !== 'stdio' ? `  auth:      ${sum.authMode}${sum.authMode === 'oauth' ? ` (${sum.oauthStatus || 'required'})` : ''}` : null,
+    sum.headerFields ? `  headers:   ${Object.entries(sum.headerFields).map(([name, saved]) => name + (saved ? '' : ' (value required)')).join(', ')}` : null,
+    sum.toolTimeoutSeconds ? `  timeout:   ${sum.toolTimeoutSeconds}s` : null,
     sum.missingEnvKeys.length ? `  missing env: ${sum.missingEnvKeys.join(', ')}` : null,
     sum.error ? `  error: ${sum.error}` : null,
     `  tools: ${sum.tools.discovered} discovered · ${sum.tools.approved} approved · ${sum.tools.pending} pending · ${sum.tools.drifted} drifted`,
@@ -1496,7 +1510,7 @@ export const COMMANDS = [
       if (v['args-file']) args = await readJsonInput(v['args-file']);
       else if (v.args !== undefined) args = parseJson(v.args, '--args');
       if (args === null || typeof args !== 'object' || Array.isArray(args)) throw usageError('Tool arguments must be a JSON object.');
-      const r = await ctx.client().api('POST', 'tools/test', { tool_id: ctx.positionals[0], arguments: args });
+      const r = await ctx.client().api('POST', 'tools/test', { tool_id: ctx.positionals[0], arguments: args }, { timeoutMs: 140_000 });
       return { exitCode: r.result?.isError ? EXIT.FAIL : EXIT.OK, data: { ...r.result, durationMs: r.durationMs }, text: renderCallResult(r.result) };
     }
   },
@@ -1731,7 +1745,7 @@ export const COMMANDS = [
     name: 'export',
     group: 'backup',
     summary: 'Export a Shelf backup: connections, approvals, settings, descriptions and profiles (no tokens).',
-    details: 'Encrypted URLs and Bearer tokens stay encrypted with this instance key; re-enter them after restoring elsewhere.',
+    details: 'Encrypted URLs, Bearer tokens and custom headers stay encrypted with this instance key; re-enter them after restoring elsewhere.',
     options: {
       output: { type: 'string', short: 'o', value: 'PATH', desc: 'Write to a file (mode 0600) instead of stdout.' },
       force: { type: 'boolean', desc: 'Overwrite an existing file.' }
@@ -2116,7 +2130,7 @@ async function runStdioBridge() {
   await c.connect(httpClient('http://127.0.0.1:' + portFromEnv() + '/mcp', { Authorization: 'Bearer ' + secret }), { timeout: 5000 });
   const s = createMcp(
     (r) => c.listTools(r.params || {}, { timeout: 60_000 }),
-    (params, e) => c.callTool(params, undefined, { timeout: 60_000, signal: e.signal }),
+    (params, e) => c.callTool(params, undefined, { timeout: 140_000, signal: e.signal }),
     { instructions: c.getInstructions(), listChanged: true }
   );
   await s.connect(new StdioServerTransport());

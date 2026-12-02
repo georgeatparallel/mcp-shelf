@@ -467,6 +467,91 @@ test('a single Bearer input accepts an encrypted token or a server environment r
   await f.api('servers/encrypted/refresh', 'POST');
 });
 
+test('custom headers are encrypted, endpoint-bound, and forwarded with the connection tool timeout', async t => {
+  const f = await fixture(t);
+  const secret = 'fixture-custom-header-key';
+  let requests = 0;
+  let redirected = 0;
+  const upstream = http.createServer(async (req, res) => {
+    requests++;
+    if (req.url === '/redirect') {
+      res.writeHead(307, { Location: '/other' }).end();
+      return;
+    }
+    if (req.url === '/other') redirected++;
+    if (req.method !== 'POST' || req.headers['x-api-key'] !== secret ||
+        req.headers['x-tenant'] !== 'fixture' || req.headers.authorization !== undefined) {
+      res.writeHead(401).end('Credential rejected');
+      return;
+    }
+    const server = createMcp(
+      () => ({ tools: [{ name: 'ping', inputSchema: { type: 'object' } }] }),
+      () => ({ structuredContent: { ok: true }, content: [{ type: 'text', text: 'pong' }] })
+    );
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+    await server.connect(transport);
+    res.once('close', () => void server.close());
+    await transport.handleRequest(req, res);
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    upstream.closeAllConnections();
+    upstream.close();
+  });
+  const endpoint = `http://127.0.0.1:${upstream.address().port}`;
+  const source = { id: 'keyed', transport: 'http', enabled: true, url: endpoint + '/mcp', toolTimeoutSeconds: 120 };
+  for (const headers of [
+    { Authorization: secret }, { 'MCP-Session-Id': secret },
+    { 'X-API-Key': secret, 'x-api-key': secret }, { 'x-api-key': secret + '\r\ninjected: yes' }
+  ]) {
+    const rejection = await f.api('servers', 'POST', { ...source, headers }, 400);
+    assert.equal(rejection.error.includes(secret), false);
+  }
+  await f.api('servers', 'POST', { ...source, toolTimeoutSeconds: 121 }, 400);
+  await f.api('servers', 'POST', { ...source, headers: { 'x-api-key': null } }, 201);
+  assert.equal((await f.get()).servers[0].headerFields['x-api-key'], false);
+  assert.match((await f.api('servers/keyed/refresh', 'POST', undefined, 502)).error, /missing custom header/);
+  assert.equal(requests, 0);
+
+  const headers = { 'X-API-Key': secret, 'X-Tenant': 'fixture' };
+  assert.equal((await f.api('servers/keyed', 'PUT', { ...source, headers })).permissions_reset, true);
+  await f.api('servers/keyed/refresh', 'POST');
+  const snapshot = (await f.get()).servers[0];
+  const backup = await f.api('backup', 'GET');
+  assert.deepEqual(snapshot.headerFields, { 'x-api-key': true, 'x-tenant': true });
+  assert.equal(snapshot.privateHeaders, undefined);
+  assert.equal(snapshot.toolTimeoutSeconds, 120);
+  assert.match(backup.servers[0].privateHeaders['x-api-key'], /^v1\./);
+  for (const value of [JSON.stringify(snapshot), JSON.stringify(backup), fs.readFileSync(f.app.config.file, 'utf8')]) {
+    assert.equal(value.includes(secret), false);
+  }
+  for (const supplied of [undefined, { 'x-tenant': null, 'X-API-Key': null }, headers]) {
+    const result = await f.api('servers/keyed', 'PUT', { ...snapshot, headers: supplied, allowlist: ['ping'] });
+    assert.equal(result.permissions_reset, false);
+  }
+  await f.restart();
+  await f.api('servers/keyed/refresh', 'POST');
+  const client = f.app.catalog.states.get('keyed').client;
+  const callTool = client.callTool.bind(client);
+  client.callTool = (request, schema, options) => {
+    assert.equal(options.timeout, 120_000);
+    return callTool(request, schema, options);
+  };
+  const gateway = await f.bridge();
+  assert.deepEqual(await data(gateway, 'call_tool', { tool_id: 'keyed/ping' }), { ok: true });
+
+  const moved = { ...snapshot, url: endpoint + '/redirect' };
+  const requestsBeforeMove = requests;
+  assert.equal((await f.api('servers/keyed', 'PUT', moved)).permissions_reset, true);
+  assert.match((await f.api('servers/keyed/refresh', 'POST', undefined, 502)).error, /missing custom header/);
+  assert.equal(requests, requestsBeforeMove);
+  await f.api('servers/keyed', 'PUT', { ...moved, headers });
+  await f.api('servers/keyed/refresh', 'POST', undefined, 502);
+  assert.equal(redirected, 0);
+  await f.api('servers/keyed', 'PUT', { ...moved, headers: {} });
+  assert.equal((await f.get()).servers[0].headerFields, undefined);
+});
+
 test('legacy HTTP+SSE upstream uses encrypted bearer auth and forwards approved tool calls', async t => {
   const fixtureState = await fixture(t);
   const gateway = await fixtureState.bridge();
@@ -662,6 +747,12 @@ test('mcpServers JSON adds connections atomically and persists only environment 
   await f.api('servers/import', 'POST', { mcpServers: { withSecret: { ...remote, url: 'https://example.com/mcp?api_key=test-value' } } }, 400);
   await f.api('servers/import', 'POST', { mcpServers: { unsupported: { serverUrl: remote.url } } }, 400);
   assert.deepEqual(await f.api('backup', 'GET'), backup);
+  await f.api('servers/import', 'POST', {
+    mcpServers: { keyed: { ...remote, headers: { 'x-api-key': 'import-fixture-key' } } }
+  }, 201);
+  const keyed = (await f.get()).servers.find(s => s.id === 'keyed');
+  assert.deepEqual(keyed.headerFields, { 'x-api-key': true });
+  assert.equal(fs.readFileSync(f.app.config.file, 'utf8').includes('import-fixture-key'), false);
 });
 test('admin guards, separate client secret, and rejected unsafe URL settings',async t=>{
  const f=await fixture(t),u=f.app.url;

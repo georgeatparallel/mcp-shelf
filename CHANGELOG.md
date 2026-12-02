@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.9.3] - 2026-12-02
+
+- Configure custom headers for Streamable HTTP connections in the workbench, through JSON import, or through the CLI. Shelf encrypts the values, keeps them hidden on edit, and requires them again if the endpoint changes.
+- Set a per-connection timeout of up to 120 seconds for remote tool calls. Existing connections keep the 30-second default.
+
 ## [0.9.2] - 2026-12-02
 
 - Load workbench scripts and translations in parallel and let browsers reuse content-versioned static assets across visits.

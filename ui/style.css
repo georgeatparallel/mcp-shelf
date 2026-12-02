@@ -1216,6 +1216,24 @@ dialog header small {
   gap: 10px;
 }
 
+#headers-wrap > summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 580;
+}
+
+#headers-wrap[open] > :not(summary) {
+  margin-top: 8px;
+}
+
+.header-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: end;
+  margin-bottom: 8px;
+}
+
 .tip {
   margin: 0;
   padding: 10px 12px;
@@ -1388,6 +1406,9 @@ dialog header small {
   }
   .cols {
     grid-template-columns: 1fr;
+  }
+  .header-row {
+    grid-template-columns: minmax(0, 1fr);
   }
   .filters {
     flex-wrap: wrap;

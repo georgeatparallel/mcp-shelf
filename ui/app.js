@@ -1439,6 +1439,25 @@ function returnFocus() {
 const dialog = $('#dialog');
 const form = $('#form');
 const f = (name) => form.elements.namedItem(name);
+const headerList = $('#headers-list');
+
+function addHeader(name = '', saved = false) {
+  const nameInput = el('input', { type: 'text', maxlength: 80, placeholder: 'x-api-key' });
+  nameInput.value = name;
+  const valueInput = el('input', {
+    type: 'password', maxlength: 8192, autocomplete: 'new-password',
+    placeholder: saved ? t('dialog.headerSaved') : ''
+  });
+  const row = el('div', { class: 'header-row' }, [
+    el('label', {}, [t('dialog.headerName'), nameInput]),
+    el('label', {}, [t('dialog.headerValue'), valueInput]),
+    btn(t('dialog.removeHeader'), () => row.remove())
+  ]);
+  headerList.append(row);
+  return nameInput;
+}
+
+$('#add-header').onclick = () => addHeader().focus();
 
 function transport() {
   const type = f('transport').value;
@@ -1447,6 +1466,8 @@ function transport() {
   const isPrivate = f('privateUrl').checked;
   $('#stdio').hidden = !std;
   $('#http').hidden = std;
+  $('#headers-wrap').hidden = type !== 'http';
+  f('toolTimeoutSeconds').disabled = std;
   f('command').required = std;
   f('url').required = !std && !(isPrivate && editing?.privateUrl);
   f('url').type = isPrivate ? 'password' : 'text';
@@ -1480,6 +1501,14 @@ function openEditor(s, button, isPrefill = false) {
   f('enabled').checked = s ? s.enabled : true;
   f('args').value = s?.args ? JSON.stringify(s.args) : '';
   f('envKeys').value = s?.envKeys?.join(', ') || '';
+  f('toolTimeoutSeconds').value = s?.toolTimeoutSeconds || '';
+  headerList.replaceChildren();
+  const headerFields = Object.entries(s?.headerFields ?? {});
+  for (const [name, saved] of headerFields) addHeader(name, saved);
+  $('#headers-wrap').open = headerFields.length > 0;
+  if (headerFields.length === 1 && !headerFields[0][1]) {
+    headerList.querySelector('input[type=password]').setAttribute('data-pending', '');
+  }
   $('#form-title').textContent = editing ? t('dialog.editTitle') : t('dialog.addTitle');
   $('#error').textContent = '';
   $('#delete-source')?.remove();
@@ -1503,12 +1532,13 @@ function openEditor(s, button, isPrefill = false) {
   transport();
   dialog.showModal();
   // Start on the first editable field rather than the close button.
-  (editing ? f('label') : f('id')).focus();
+  (headerList.querySelector('[data-pending]') || (editing ? f('label') : f('id'))).focus();
 }
 
 $('#x').onclick = $('#cancel').onclick = () => dialog.close();
 dialog.addEventListener('close', () => {
   f('bearerToken').value = '';
+  headerList.replaceChildren();
   returnFocus();
 });
 f('transport').addEventListener('change', transport);
@@ -1542,15 +1572,41 @@ form.addEventListener('submit', async (e) => {
     enabled: f('enabled').checked
   };
   if (data.transport !== 'stdio' && data.authMode === 'bearer') data.bearerToken = f('bearerToken').value;
+  if (data.transport !== 'stdio') data.toolTimeoutSeconds = f('toolTimeoutSeconds').valueAsNumber || 30;
+  if (data.transport === 'http') {
+    const entries = new Map();
+    for (const row of headerList.children) {
+      const [nameInput, valueInput] = row.querySelectorAll('input');
+      const name = nameInput.value.trim().toLowerCase();
+      if (!name && !valueInput.value) continue;
+      if (!name || entries.has(name)) {
+        error.textContent = t('dialog.headerNameError');
+        return;
+      }
+      entries.set(name, valueInput.value || null);
+    }
+    data.headers = Object.fromEntries(entries);
+  }
   const submit = form.querySelector('[type=submit]');
   submit.disabled = true;
   try {
     const r = await (editing ? update(editing, data) : request('servers', 'POST', data));
+    const discover = data.enabled && (!editing || r.permissions_reset || !editing.enabled) &&
+      Object.values(data.headers ?? {}).some((value) => value !== null);
     dialog.close();
+    let discoveryError;
+    if (discover) {
+      try {
+        await request('servers/' + data.id + '/refresh', 'POST');
+      } catch (err) {
+        discoveryError = err;
+      }
+    }
     await load();
     render();
     returnFocus();
-    toast(r.permissions_reset ? t('toast.savedReset') : t('toast.saved'));
+    if (discoveryError) toast(t('toast.savedDiscoveryError', { error: discoveryError.message }), true);
+    else toast(r.permissions_reset ? t('toast.savedReset') : t('toast.saved'));
   } catch (err) {
     if (err.handled) return;
     if (dialog.open) error.textContent = err.message;

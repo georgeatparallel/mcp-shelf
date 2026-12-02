@@ -127,6 +127,13 @@
             <p class="tip" id="bearer-hint" data-i18n="dialog.bearerHint">Paste a token to save it encrypted, or enter ${MY_MCP_TOKEN} to use a server environment variable.</p>
             <p class="tip" id="bearer-saved-hint" data-i18n="dialog.bearerSavedHint" hidden>Leave blank to keep the saved token.</p>
           </div>
+          <details id="headers-wrap">
+            <summary data-i18n="dialog.customHeaders">Custom headers</summary>
+            <p class="tip" data-i18n="dialog.customHeadersHint">Values are encrypted. Leave a saved value blank to keep it.</p>
+            <div id="headers-list"></div>
+            <button type="button" id="add-header" data-i18n="dialog.addHeader">Add header</button>
+          </details>
+          <label><span data-i18n="dialog.toolTimeout">Tool call timeout (seconds)</span><input name="toolTimeoutSeconds" type="number" min="30" max="120" placeholder="30"></label>
         </div>
         <label class="check"><input type="checkbox" name="enabled" checked><span data-i18n="dialog.enabled">Enable connection</span></label>
         <p class="tip" data-i18n="dialog.tip">Only add trusted servers. Local stdio processes run with your user permissions. Changing the command, URL, or credential settings resets tool approvals.</p>

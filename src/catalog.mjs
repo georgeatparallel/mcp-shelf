@@ -97,6 +97,17 @@ export const newClient = () => new Client({ name: APP_NAME, version: APP_VERSION
 
 const fetchWithoutRedirects = (fetchFn) => (input, init) => fetchFn(input, { ...init, redirect: 'error' });
 
+function fetchWithEndpointHeaders(endpoint, headers, fetchFn) {
+  const target = new URL(endpoint).href;
+  return (input, init) => {
+    const url = input instanceof Request ? input.url : input;
+    if (new URL(url).href !== target) return fetchFn(input, init);
+    const merged = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+    for (const [name, value] of Object.entries(headers)) merged.set(name, value);
+    return fetchFn(input, { ...init, headers: merged });
+  };
+}
+
 export const httpClient = (url, headers = {}, authProvider = undefined, fetchFn = fetch) =>
   new StreamableHTTPClientTransport(new URL(url), {
     ...(authProvider ? { authProvider } : {}),
@@ -176,7 +187,7 @@ function missingEnvKeysFor(s) {
   return [];
 }
 
-const hasPrivateCredentials = (s) => Boolean(s.privateEndpoint || s.privateBearerToken);
+const hasPrivateCredentials = (s) => Boolean(s.privateEndpoint || s.privateBearerToken || s.privateHeaders);
 
 const profileAllows = (profile, sid) =>
   !profile || profile.scope === 'all' || (profile.scope === 'selected' && profile.servers.includes(sid));
@@ -552,13 +563,23 @@ export class Catalog {
           if (s.privateEndpoint) error = 'The saved remote URL is unavailable. Enter it again in Edit Connection.';
           const endpoint = this.cfg.resolveEndpoint(s);
           error = initialError;
+          let upstreamHeaders;
+          try {
+            upstreamHeaders = s.privateHeaders && this.cfg.resolveHeaders(s);
+          } catch (err) {
+            error = err.message;
+            throw new Error();
+          }
+          const upstreamFetch = (fetchFn) => upstreamHeaders
+            ? fetchWithEndpointHeaders(endpoint, upstreamHeaders, fetchFn)
+            : fetchFn;
           if (s.authMode === 'oauth') {
             if (!this.oauthStore?.hasTokens(s.id)) {
               error = 'OAuth sign-in required. Click OAuth Sign In in Connections.';
               throw new Error('');
             }
             const provider = this.oauthStore.createProvider(s.id);
-            transport = remoteClient(endpoint, {}, provider, this.oauthStore.fetchFor(s.id));
+            transport = remoteClient(endpoint, {}, provider, upstreamFetch(this.oauthStore.fetchFor(s.id)));
           } else {
             let token;
             try {
@@ -567,7 +588,7 @@ export class Catalog {
               error = err.message;
               throw new Error();
             }
-            transport = remoteClient(endpoint, token ? { Authorization: 'Bearer ' + token } : {});
+            transport = remoteClient(endpoint, token ? { Authorization: 'Bearer ' + token } : {}, undefined, upstreamFetch(fetch));
           }
         }
         const c = newClient();
@@ -693,11 +714,14 @@ export class Catalog {
   snapshot({ toolNamesOnly = false } = {}) {
     return this.cfg.get().servers.map((s) => {
       const r = this.states.get(s.id);
-      const { privateEndpoint, privateBearerToken, ...connection } = s;
+      const { privateEndpoint, privateBearerToken, privateHeaders, ...connection } = s;
       return {
         ...connection,
         ...(privateEndpoint ? { privateUrl: true } : {}),
         ...(privateBearerToken ? { bearerTokenStored: true } : {}),
+        ...(privateHeaders ? {
+          headerFields: Object.fromEntries(Object.entries(privateHeaders).map(([name, value]) => [name, value !== null]))
+        } : {}),
         status: s.enabled ? r?.status || 'idle' : 'disabled',
         error: s.enabled ? r?.error || null : null,
         oauthStatus: s.authMode === 'oauth' ? this.oauthStore?.getStatus(s.id) || 'required' : null,
@@ -999,7 +1023,8 @@ export class Catalog {
       let result;
       r.inflight = (r.inflight || 0) + 1;
       try {
-        result = await r.client.callTool({ name: n, arguments: a }, undefined, { signal, timeout: timeoutMs });
+        const timeout = Math.max(timeoutMs, (s.toolTimeoutSeconds ?? 0) * 1_000);
+        result = await r.client.callTool({ name: n, arguments: a }, undefined, { signal, timeout });
       } finally {
         r.inflight--;
         r.lastUsed = Date.now();

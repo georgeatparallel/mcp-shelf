@@ -981,7 +981,7 @@ export async function launch({
     }
   });
 
-  // Must exceed upstream callTool timeout (30s) and stdio bridge timeout (60s)
+  // Limit time spent receiving an incoming request. Upstream calls are timed separately.
   server.requestTimeout = 65_000;
   server.headersTimeout = 10_000;
 

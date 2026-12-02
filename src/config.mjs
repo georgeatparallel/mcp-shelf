@@ -67,6 +67,27 @@ export const envName = /^(?!(?:constructor|prototype|__proto__)$)[A-Za-z_][A-Za-
 export const toolId = /^[a-z][a-z0-9_-]{0,47}\/[A-Za-z0-9_.-]{1,128}$/;
 const sealedCredential = /^v1\.[\w-]{16}\.[\w-]{22}\.[\w-]{1,25000}$/;
 const bearerEnvReference = /^\$\{([^{}]*)\}$/;
+const headerName = /^[!#$%&'*+.^_`|~0-9a-z-]{1,80}$/;
+const reservedHeaders = new Set([
+  'accept', 'accept-encoding', 'authorization', 'connection', 'content-encoding',
+  'content-length', 'content-type', 'cookie', 'expect', 'forwarded', 'host',
+  'keep-alive', 'last-event-id', 'origin', 'set-cookie', 'te', 'trailer',
+  'transfer-encoding', 'upgrade', 'via'
+]);
+
+function headerEntries(headers) {
+  if (!rec(headers) || Object.keys(headers).length > 12) throw fail('Enter up to 12 custom headers as a JSON object.');
+  const entries = new Map();
+  for (const [rawName, value] of Object.entries(headers)) {
+    const name = rawName.trim().toLowerCase();
+    if (!headerName.test(name) || /^(?:mcp-|proxy-|sec-|x-forwarded-)/.test(name) || reservedHeaders.has(name)) {
+      throw fail('A custom header name is invalid or reserved by HTTP, MCP, or authentication.');
+    }
+    if (entries.has(name)) throw fail('Custom header names must be unique.');
+    entries.set(name, value);
+  }
+  return [...entries].sort(([a], [b]) => a.localeCompare(b));
+}
 
 export const token = () => randomBytes(32).toString('hex');
 export const jsz = (x) => Buffer.byteLength(JSON.stringify(x));
@@ -224,6 +245,15 @@ export function source(v) {
     typeof privateEndpoint !== 'string' || !sealedCredential.test(privateEndpoint)
   )) throw fail('Invalid encrypted remote URL.');
   const endpoint = privateEndpoint ? { url: '', privateEndpoint } : { url: remoteUrl(v.url) };
+  const customHeaders = v.privateHeaders === undefined ? [] : headerEntries(v.privateHeaders);
+  if (customHeaders.length && (v.transport !== 'http' || customHeaders.some(([, value]) =>
+    value !== null && (typeof value !== 'string' || !sealedCredential.test(value))))) {
+    throw fail('Invalid encrypted custom headers.');
+  }
+  const toolTimeoutSeconds = v.toolTimeoutSeconds;
+  if (toolTimeoutSeconds !== undefined && (
+    !Number.isInteger(toolTimeoutSeconds) || toolTimeoutSeconds < 30 || toolTimeoutSeconds > 120
+  )) throw fail('Tool timeout must be a whole number from 30 to 120 seconds.');
   const bearerEnv = limited(v.bearerEnv, 'bearerEnv', 100);
   if (bearerEnv && !isAllowedEnvName(bearerEnv)) {
     throw fail('Invalid or protected Bearer environment variable name.');
@@ -243,6 +273,8 @@ export function source(v) {
     ...common,
     ...endpoint,
     authMode,
+    ...(customHeaders.length ? { privateHeaders: Object.fromEntries(customHeaders) } : {}),
+    ...(toolTimeoutSeconds !== undefined && toolTimeoutSeconds !== 30 ? { toolTimeoutSeconds } : {}),
     bearerEnv: authMode === 'bearer' ? bearerEnv : '',
     ...(privateBearerToken ? { privateBearerToken } : {})
   };
@@ -275,9 +307,6 @@ export function importConnections(payload, existing, prepareSource) {
           (transport !== 'stdio' && entry.command !== undefined)) {
         throw fail('The connection fields do not match the declared transport.');
       }
-      if (entry.headers !== undefined && (!rec(entry.headers) || Object.keys(entry.headers).length)) {
-        throw fail('Remove inline headers and configure authentication separately.');
-      }
       if (entry.env !== undefined && !rec(entry.env)) throw fail('env must be an object.');
       const args = array(entry.args, (arg) => arg.length <= 4096 && !arg.includes('\0'), 'arguments', 100);
       if (args.some((arg) => /^--(?:api[-_]?key|(?:access[-_]?)?token|password|secret|authorization|headers?)(?:=|$)/i.test(arg))) {
@@ -295,6 +324,7 @@ export function importConnections(payload, existing, prepareSource) {
         cwd: entry.cwd,
         envKeys: Object.keys(entry.env ?? {}),
         url: entry.url,
+        headers: entry.headers,
         privateUrl: payload.protectRemoteUrls === true && transport !== 'stdio'
       });
       used.add(id);
@@ -309,7 +339,7 @@ export function importConnections(payload, existing, prepareSource) {
 export const signature = (s) =>
   JSON.stringify([
     s.transport, s.command, s.cwd, s.args, s.envKeys, s.privateEndpoint || s.url,
-    s.authMode, s.bearerEnv, s.privateBearerToken
+    s.authMode, s.bearerEnv, s.privateBearerToken, s.privateHeaders
   ]);
 
 function endpointKey(dir, create) {
@@ -369,6 +399,48 @@ function resolveBearerToken(dir, connection) {
   const value = process.env[connection.bearerEnv];
   if (!value) throw fail(`Missing Bearer environment variable: ${connection.bearerEnv}.`);
   return value;
+}
+
+const headerScope = (id, name, endpoint) => JSON.stringify(['header', id, name, endpoint]);
+
+function resolveHeaders(dir, connection) {
+  return Object.fromEntries(Object.entries(connection.privateHeaders ?? {}).map(([name, encrypted]) => {
+    if (encrypted === null) throw fail('Enter the missing custom header values in Edit Connection.');
+    try {
+      return [name, openCredential(dir, headerScope(connection.id, name, connection.privateEndpoint || connection.url), encrypted)];
+    } catch {
+      throw fail('A saved custom header is unavailable. Enter its value again in Edit Connection.');
+    }
+  }));
+}
+
+function prepareHeaders(dir, v, previous, endpoint) {
+  const saved = previous?.privateHeaders ?? {};
+  const entries = v.headers === undefined
+    ? Object.keys(saved).map((name) => [name, null])
+    : headerEntries(v.headers);
+  if (v.transport !== 'http') {
+    if (v.headers !== undefined && entries.length) throw fail('Custom headers require Streamable HTTP.');
+    return undefined;
+  }
+  const sameEndpoint = previous && (previous.privateEndpoint || previous.url) === endpoint;
+  return Object.fromEntries(entries.map(([name, raw]) => {
+    const encrypted = sameEndpoint && Object.hasOwn(saved, name) ? saved[name] : null;
+    if (raw === null) return [name, encrypted];
+    if (typeof raw !== 'string' || raw.length > 8192 || !/^[\x20-\x7e]+$/.test(raw) || !raw.trim()) {
+      throw fail('Custom header values must contain 1 to 8192 printable ASCII characters.');
+    }
+    const value = raw.trim();
+    const scope = headerScope(v.id, name, endpoint);
+    if (encrypted) {
+      try {
+        if (same(openCredential(dir, scope, encrypted), value)) return [name, encrypted];
+      } catch {
+        // Entering a replacement can repair an unreadable saved value.
+      }
+    }
+    return [name, sealCredential(dir, scope, value)];
+  }));
 }
 
 function prepareBearer(dir, v, previous) {
@@ -558,10 +630,13 @@ export function openConfig(dir) {
         ? (keepPrivateUrl && previous?.privateEndpoint) || sealCredential(dir, v.id, remoteUrl(v.url, true))
         : undefined;
       const bearer = prepareBearer(dir, v, previous);
-      return source({ ...v, privateEndpoint, privateBearerToken: undefined, ...bearer });
+      const endpoint = v.transport === 'http' ? privateEndpoint || remoteUrl(v.url) : undefined;
+      const privateHeaders = prepareHeaders(dir, v, previous, endpoint);
+      return source({ ...v, privateEndpoint, privateHeaders, privateBearerToken: undefined, ...bearer });
     },
     resolveEndpoint: (connection) => resolveEndpoint(dir, connection),
     resolveBearerToken: (connection) => resolveBearerToken(dir, connection),
+    resolveHeaders: (connection) => resolveHeaders(dir, connection),
     save(next) {
       const temp = path.join(dir, '.save-' + token());
       try {
