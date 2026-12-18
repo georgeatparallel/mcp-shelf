@@ -2,7 +2,7 @@
 
 [上游接入示例](README.zh-CN.md) · [English](exa.md)
 
-[Exa MCP 服务](https://exa.ai/docs/get-started/exa-mcp) 会收到搜索词。请仅搜索公开信息。免密钥搜索有频率限制。
+[Exa MCP 服务](https://exa.ai/docs/get-started/exa-mcp) 会收到搜索词和搜索目标。请仅搜索公开信息。免密钥搜索有频率限制。
 
 ## 添加连接
 
@@ -28,5 +28,5 @@ mcp-shelf connect --profile docs-search
 使用输出的 URL 接入，通过 OAuth 2.1 登录或配置该视角的 Bearer 令牌。确认 `list_mcps` 只列出 `exa`。用以下参数调用 `call_tool`，检查结果中是否有来自 nodejs.org 的文档。
 
 ```json
-{"tool_id":"exa/web_search_exa","arguments":{"query":"site:nodejs.org Node.js test runner"}}
+{"tool_id":"exa/web_search_exa","arguments":{"objective":"Find the official Node.js test runner documentation.","query":"site:nodejs.org Node.js test runner"}}
 ```

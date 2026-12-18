@@ -2,7 +2,7 @@
 
 [Upstream integration examples](README.md) · [简体中文](exa.zh-CN.md)
 
-The [Exa MCP server](https://exa.ai/docs/get-started/exa-mcp) receives your search query. Use public information only. Search without an API key is rate limited.
+The [Exa MCP server](https://exa.ai/docs/get-started/exa-mcp) receives your search query and objective. Use public information only. Search without an API key is rate limited.
 
 ## Add the connection
 
@@ -28,5 +28,5 @@ mcp-shelf connect --profile docs-search
 Connect to the printed URL using OAuth 2.1 or the profile’s Bearer token. Check that `list_mcps` shows only `exa`. Pass this input to `call_tool` and look for a result from nodejs.org.
 
 ```json
-{"tool_id":"exa/web_search_exa","arguments":{"query":"site:nodejs.org Node.js test runner"}}
+{"tool_id":"exa/web_search_exa","arguments":{"objective":"Find the official Node.js test runner documentation.","query":"site:nodejs.org Node.js test runner"}}
 ```
